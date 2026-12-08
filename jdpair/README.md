@@ -53,10 +53,6 @@ This creates, in `certs/`:
 
 …and it writes **`jdpair/source/certs.h`** — the leaf cert + key that get compiled into the plugin.
 
-All of these are already in `.gitignore`. **Never commit them and never put `ca_key.pem`, `certs.h`,
-or `leaf_key.pem` anywhere public.** The only one that's safe to keep around is `ca_cert.pem`, and even
-that you only ever install on your *own* phone — you don't distribute it.
-
 > On Git Bash the script already sets `MSYS_NO_PATHCONV=1` / `MSYS2_ARG_CONV_EXCL='*'` so the
 > `-subj "/CN=..."` arguments aren't mangled into Windows paths, and it strips `\r` so the C strings
 > in `certs.h` stay valid. If `openssl` isn't found, you're not in Git Bash.
