@@ -134,7 +134,8 @@ full steps are in [`jdpair/README.md`](../jdpair/README.md), summarized here.
    ```
    This writes **your own** CA (`certs/ca_cert.pem`) and `jdpair/source/certs.h`. Then set
    `OO_PS4_TOOLCHAIN` and `GOLDHEN_SDK` and run **`jdpair/build.bat`** → produces **your own**
-   `jdpair.prx`. (See `jdpair/README.md` for the toolchain details.)
+   `jdpair.prx`. First-time setup — where to download the OpenOrbis toolchain, LLVM and the GoldHEN
+   SDK, and the one-time SDK build — is in [`BUILDING.md`](../BUILDING.md).
 2. Over FTP, copy **your `jdpair.prx`** into **`/data/GoldHEN/plugins/`**.
 3. In **`/data/GoldHEN/plugins.ini`**, add it under the **same `[CUSA23976]`** section, next to npfix:
    ```

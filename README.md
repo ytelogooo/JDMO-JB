@@ -28,25 +28,33 @@ game's own `:8080` scoring socket. Status is logged to `/data/jdpair.log`.
 
 ## Build prerequisites
 
+Where to download each tool and the one-time GoldHEN SDK build are in
+**[BUILDING.md](BUILDING.md)**. In short:
+
 - A jailbroken PS4 with **GoldHEN** (for running the plugins).
-- **OpenOrbis PS4 Toolchain** — set `OO_PS4_TOOLCHAIN`.
-- **GoldHEN Plugins SDK** (built) — set `GOLDHEN_SDK` (needs `build/crtprx.o` + `libGoldHEN_Hook`).
-- `clang` + `ld.lld` on PATH. `openssl` (Git Bash on Windows) for the cert step.
+- **[OpenOrbis PS4 Toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain)** — set `OO_PS4_TOOLCHAIN`.
+- **[LLVM 10+](https://github.com/llvm/llvm-project/releases)** — `clang`, `ld.lld`, `llvm-ar` on PATH.
+- **[GoldHEN Plugins SDK](https://github.com/GoldHEN/GoldHEN_Plugins_SDK)** — built once with
+  `build_static.bat`; set `GOLDHEN_SDK` (produces `build/crtprx.o` + `libGoldHEN_Hook.a`).
+- **openssl** via **Git Bash** (Git for Windows) for the cert step.
 
 ## Build
 
-```sh
-# 1) pairing plugin's TLS cert (also writes the CA to install on your phone)
-bash certs/gen-certs.sh
+`jdmo_npfix.prx` and `jdmo_minter.pkg` are **prebuilt** on [Releases](../../releases).
+**`jdpair.prx` is build-your-own** — it embeds a TLS cert you generate, so don't ship or reuse
+someone else's. Full steps in **[BUILDING.md](BUILDING.md)**; the short version (Windows, env vars set):
 
-# 2) each component (Windows; run in its folder)
-cd jdpair       && build.bat   ::-> jdpair.prx
-cd jdmo_npfix   && build.bat   ::-> jdmo_npfix.prx
-cd jdmo_minter  && build.bat   ::-> IV0000-JDMO00100_00-JDMOMINTER000100.pkg
+```sh
+# jdpair — generate YOUR cert first (Git Bash), then build
+bash certs/gen-certs.sh            # writes jdpair/source/certs.h + your own certs/ca_cert.pem
+cd jdpair       && build.bat       # -> jdpair.prx   (install YOUR certs/ca_cert.pem on your phone)
+
+# optional: build the two prebuilt ones yourself
+cd jdmo_npfix   && build.bat       # -> jdmo_npfix.prx
+cd jdmo_minter  && build.bat       # -> jdmo_minter.pkg
 ```
 
-Install per **[docs/TUTORIAL.md](docs/TUTORIAL.md)**. Prebuilt binaries are attached to
-[Releases](../../releases).
+Install per **[docs/TUTORIAL.md](docs/TUTORIAL.md)**.
 
 ## Credits
 
