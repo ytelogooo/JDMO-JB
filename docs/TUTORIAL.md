@@ -32,7 +32,7 @@ You must finish Part 1 first. Part 2 does nothing on its own.
 
 ## What you need
 
-- A **jailbroken PS4 on firmware 9.00** with **GoldHEN** installed and working.
+- A **jailbroken PS4** with **GoldHEN** installed and working.
 - **Just Dance 2021** installed.
 - A way to copy files to the PS4 over your network — **FTP** (GoldHEN has an FTP server built in).
 - A **phone** (iOS or Android) on the **same Wi‑Fi** as the PS4, with the official
