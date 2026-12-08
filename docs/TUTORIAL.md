@@ -13,15 +13,20 @@ You must finish Part 1 first. Part 2 does nothing on its own.
 
 ---
 
-## What's in this pack
+## What's in this repo
 
 | File | Part | What it is |
 | --- | --- | --- |
-| `jdmo_npfix.prx` | 1 | In‑game plugin that clears the PSN error and connects to JDMO |
-| `jdmo_minter.pkg` | 1 | The console‑login app (install it; see Step 1.3) |
-| `jdpair.prx` | 2 | The phone‑pairing plugin |
-| `jd_tester_ca.pem` | 2 | Certificate to install/trust on your phone |
+| `jdmo_npfix.prx` | 1 | In‑game plugin that clears the PSN error and connects to JDMO (release download) |
+| `jdmo_minter.pkg` | 1 | The console‑login app (release download; see Step 1.3) |
+| `jdpair.prx` | 2 | The phone‑pairing plugin — **you build this yourself** (see [`jdpair/README.md`](../jdpair/README.md)) |
+| `certs/gen-certs.sh` | 2 | Generates **your own** pairing certificate + CA to build jdpair with |
 | This file | — | The tutorial |
+
+> `jdmo_npfix.prx` and `jdmo_minter.pkg` are prebuilt downloads on the release. **`jdpair.prx` is not
+> shipped** — you generate your own certificate and build it yourself (Part 2). That's deliberate:
+> installing a CA someone else made would make your phone trust them for every HTTPS site, so everyone
+> uses their own.
 
 ---
 
@@ -75,13 +80,35 @@ The **JDMO Minter** is a home‑screen app that signs your console into JDMO and
 
 1. Install **`jdmo_minter.pkg`** like any homebrew (GoldHEN **Debug Settings → Package Installer**,
    or your usual installer). You'll get a **JDMO Minter** app on the home screen.
-2. **One‑time token:** on your phone/PC browser, log in at **c0llydoll.com** and grab your Hub
-   token (the JDMO site / "Copy JDMO token" helper). Paste it into a plain text file named
-   **exactly** `jdmo_authtoken.txt` — just the token, nothing else.
+
+2. **Get your Hub token (one time only).** On a PC/phone browser, log in at **c0llydoll.com**, then:
+   - Press **F12** to open developer tools and click the **Console** tab.
+   - Paste this and press Enter — it copies your token straight to the clipboard:
+     ```js
+     copy(localStorage.getItem('authToken'))
+     ```
+     (To just see it instead, run `localStorage.getItem('authToken')` — it's the long `ey…`
+     value with two dots in it.)
+   - Paste the token into a plain text file named **exactly** `jdmo_authtoken.txt` — **just the
+     token on one line**, no quotes, no spaces, no blank line after it.
+
 3. Over FTP, copy `jdmo_authtoken.txt` into **`/data/`** (so it's `/data/jdmo_authtoken.txt`).
-4. Launch **JDMO Minter**. You'll see "passkey registered on this PS4", then
-   "fresh ticket saved — launch Just Dance now!", and it returns to the home screen.
-   (After this you never need the token again — just run the Minter before playing.)
+
+4. Launch **JDMO Minter**. On this first run it uses that token to **register a passkey that lives
+   on your PS4**, and you'll see "passkey registered on this PS4", then "fresh ticket saved —
+   launch Just Dance now!", and it returns to the home screen.
+
+> **What just happened (and why you only copy the token once):**
+> The Minter turns your console into its own login device. On the **first** run it uses the token
+> above to register a **software passkey** with JDMO — it generates a key *on the PS4* and saves it
+> as `/data/jdmo_pk.bin` (+ `jdmo_cred.bin`, `jdmo_uh.txt`). From then on, **every** run logs in
+> with that passkey (no browser, no token, no captcha), pulls a fresh login token, and saves a
+> fresh game ticket to `/data/jdmo_ticket.txt` that the game reads. So after this one setup you
+> **never touch the website or the token again** — just run the Minter before you play.
+>
+> The token from step 2 **expires**, but that only matters for this one-time registration. If you
+> ever need to re-register (e.g. you wipe `/data/` or reinstall), grab a fresh token the same way.
+> If a run ever fails, check `/data/jdmo_minter.log`.
 
 ### 1.4 — Confirm online
 
@@ -96,27 +123,36 @@ Launch **Just Dance 2021 → World Dance Floor**. You should be online as your J
 # PART 2 — Phone pairing (official Just Dance Controller app)
 
 Now add the phone‑pairing plugin so the official app pairs to your console and scores, with no PC.
-Files for this part are in the **`jdpair-tester`** pack (`jdpair.prx`, `jd_tester_ca.pem`).
+Unlike Part 1's prebuilt plugins, **you build `jdpair.prx` yourself and use your own certificate** —
+full steps are in [`jdpair/README.md`](../jdpair/README.md), summarized here.
 
-### 2.1 — Install the pairing plugin
+### 2.1 — Build and install the pairing plugin
 
-1. Over FTP, copy **`jdpair.prx`** into **`/data/GoldHEN/plugins/`**.
-2. In **`/data/GoldHEN/plugins.ini`**, add it under the **same `[CUSA23976]`** section, next to npfix:
+1. **Generate your certificate + build the plugin** (one time). In **Git Bash**, from the repo root:
+   ```sh
+   bash certs/gen-certs.sh
+   ```
+   This writes **your own** CA (`certs/ca_cert.pem`) and `jdpair/source/certs.h`. Then set
+   `OO_PS4_TOOLCHAIN` and `GOLDHEN_SDK` and run **`jdpair/build.bat`** → produces **your own**
+   `jdpair.prx`. (See `jdpair/README.md` for the toolchain details.)
+2. Over FTP, copy **your `jdpair.prx`** into **`/data/GoldHEN/plugins/`**.
+3. In **`/data/GoldHEN/plugins.ini`**, add it under the **same `[CUSA23976]`** section, next to npfix:
    ```
    [CUSA23976]
    /data/GoldHEN/plugins/jdmo_npfix.prx
    /data/GoldHEN/plugins/jdpair.prx
    ```
-3. Save and **restart the PS4**.
+4. Save and **restart the PS4**.
 
-### 2.2 — Trust the certificate on your phone
+### 2.2 — Trust your certificate on your phone
 
-Install **`jd_tester_ca.pem`** as a trusted CA:
+Install **your own `certs/ca_cert.pem`** — the one `gen-certs.sh` generated in Step 2.1 — as a
+trusted CA. **Only ever install a `ca_cert.pem` you generated yourself; never one someone else gave you.**
 
 - **iPhone:** send the file to the phone and open it → install the profile
   (Settings → General → VPN & Device Management). Then **turn it on**:
   Settings → General → About → **Certificate Trust Settings** → enable full trust for
-  **"JD Pairing Test CA"**.
+  **"JD Pairing CA"**.
 - **Android:** Settings → Security → **Encryption & credentials → Install a certificate →
   CA certificate** → pick the file. *(If pairing later fails at the TLS step, your Android app
   may ignore user CAs — manual code pairing in the app usually still works.)*
@@ -155,12 +191,17 @@ else is forwarded normally.
 - **Different Just Dance version:** if your game isn't `CUSA23976`, use your title's ID for the
   `plugins.ini` section.
 
-## When you're done testing
+## When you're done
 
-- Remove **"JD Pairing Test CA"** from the phone and set the phone's DNS back to automatic.
-- The bundled cert/key are a throwaway pair, only valid for the Just Dance pairing hostnames.
+- Remove **"JD Pairing CA"** from the phone's trusted certificates and set the phone's DNS back to
+  automatic.
+- Your CA/leaf keys only ever lived on your build machine. Once pairing works you can delete
+  `certs/ca_key.pem`, `certs/leaf_key.pem`, and `jdpair/source/certs.h` — the leaf key is already
+  compiled into your `jdpair.prx`, so nothing breaks. Rerun `gen-certs.sh` if you ever rebuild.
+- **Never share your `ca_cert.pem` or your built `jdpair.prx`.** Both are tied to your private key;
+  anyone else should generate and build their own.
 
 ---
 
 *Part 1 (JDMO base + npfix + minter) is the standard JDMO setup — get those files and help from
-the JDMO community (c0llydoll.com). Part 2 (jdpair) is the add‑on in this pack.*
+the JDMO community (c0llydoll.com). Part 2 (jdpair) is the add‑on in this repo, built from source.*
