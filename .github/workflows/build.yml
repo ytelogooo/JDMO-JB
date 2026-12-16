@@ -34,15 +34,17 @@ jobs:
           dotnet --version || echo "dotnet (preinstalled) not found - only the .pkg step needs it"
 
       - name: Fetch OpenOrbis PS4 Toolchain
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -e
           mkdir -p "$HOME/oo"
           ASSET=""
-          LATEST=$(curl -fsSL https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
+          LATEST=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
                    | python3 -c 'import sys,json;print(json.load(sys.stdin).get("tag_name",""))' || true)
           for TAG in "${OO_VERSION}" "${LATEST}"; do
             [ -z "$TAG" ] && continue
-            ASSET=$(curl -fsSL "https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/${TAG}" \
+            ASSET=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/${TAG}" \
                     | python3 -c "import sys,json; d=json.load(sys.stdin); a=[x['browser_download_url'] for x in d.get('assets',[]) if x['name'].endswith(('.tar.gz','.tgz'))]; print(a[0] if a else '')" || true)
             if [ -n "$ASSET" ]; then echo "using toolchain tag ${TAG}"; break; fi
           done
