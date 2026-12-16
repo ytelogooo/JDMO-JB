@@ -49,6 +49,11 @@ You must finish Part 1 first. Part 2 does nothing on its own.
 JDMO ("Just Dance Melody Online") is the community server that replaces Ubisoft's dead
 online service. This part gets your game connected to it, which is what clears the PSN error.
 
+> **Part 1 at a glance:** JDMO base setup + account → npfix into `plugins.ini` → **put your Hub
+> token in `/data/jdmo_authtoken.txt` first** → launch the Minter **once** (registers the passkey) →
+> launch Just Dance (JDMO‑themed menu = success). The token must be in place *before* you launch the
+> Minter — it reads it at launch. After this one time, npfix handles login itself every launch.
+
 ### 1.1 — Do JDMO's base setup + make an account
 
 1. Go to **c0llydoll.com** and follow the **official JDMO tutorial** (c0llydoll.com/tutorial)
