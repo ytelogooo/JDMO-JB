@@ -1,0 +1,18 @@
+# build outputs
+build/
+*.o
+*.o.stub
+*.elf
+*.oelf
+eboot.bin
+pkg.gp4
+*.pkg
+# built plugins (ship these via GitHub Releases, not the tree)
+/jdpair/jdpair.prx
+/jdmo_npfix/jdmo_npfix.prx
+# generated TLS material (never commit private keys)
+/jdpair/source/certs.h
+/certs/ca_cert.pem
+/certs/ca_key.pem
+/certs/leaf_*.pem
+/certs/*.srl
