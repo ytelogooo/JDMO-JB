@@ -483,15 +483,19 @@ static void jdmo_passkey_refresh(void){
             if(rl>0){
                 static char reqbody[6144];
                 int bl = snprintf(reqbody, sizeof(reqbody), "{\"challengeId\":\"%s\",\"response\":%s,\"isTauri\":false}", challengeId, respjson);
-                st = pk_http(tmpl, "POST", JDMO_LOGIN_FIN, reqbody, bl, resp, sizeof(resp));
-                loghex("passkey: login/finish status", (uint64_t)(uint32_t)st);
-                if(st==200){
-                    char token[1200]={0};
-                    if(pk_jstr(resp, "\"token\":\"", token, sizeof(token))){
-                        int fd=open(JDMO_AUTHTOKEN_PATH, O_WRONLY|O_CREAT|O_TRUNC, 0777);
-                        if(fd>=0){ write(fd, token, strlen(token)); close(fd); logs("passkey: fresh token written\n"); }
-                        else logs("passkey: token write failed\n");
-                    } else logs("passkey: no token in login response\n");
+                if(bl < 0 || bl >= (int)sizeof(reqbody)){
+                    logs("passkey: login body too large -> abort\n");  // never send a length past the buffer
+                } else {
+                    st = pk_http(tmpl, "POST", JDMO_LOGIN_FIN, reqbody, bl, resp, sizeof(resp));
+                    loghex("passkey: login/finish status", (uint64_t)(uint32_t)st);
+                    if(st==200){
+                        char token[1200]={0};
+                        if(pk_jstr(resp, "\"token\":\"", token, sizeof(token))){
+                            int fd=open(JDMO_AUTHTOKEN_PATH, O_WRONLY|O_CREAT|O_TRUNC, 0777);
+                            if(fd>=0){ write(fd, token, strlen(token)); close(fd); logs("passkey: fresh token written\n"); }
+                            else logs("passkey: token write failed\n");
+                        } else logs("passkey: no token in login response\n");
+                    }
                 }
             } else logs("passkey: assertion build failed\n");
         } else logs("passkey: login/start parse failed\n");
