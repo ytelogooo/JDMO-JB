@@ -118,8 +118,9 @@ you never open the Minter again.
 
 ### 1.4 — Confirm online
 
-Launch **Just Dance 2021 → World Dance Floor**. You should be online as your JDMO name, with
-**no PSN error**. If this works, Part 1 is done.
+Launch **Just Dance 2021**. You can tell the mod is working **right from the main menu** — it shows
+**JDMO‑themed images/icons** instead of the stock ones, and there's **no PSN error**. You don't need
+to enter World Dance Floor to check. If the menu looks JDMO‑themed, Part 1 is done.
 
 > **Everyday use from now on: just launch Just Dance.** npfix refreshes your login automatically at
 > launch — no Minter, no token, no PC, ever again. You can confirm it worked in `/data/jdmo_npfix.log`:
