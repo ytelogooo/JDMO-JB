@@ -70,7 +70,9 @@ throwing the online/PSN error and talks to JDMO instead.
    [CUSA23976]
    /data/GoldHEN/plugins/jdmo_npfix.prx
    ```
-3. Save it back and **restart the PS4** so the plugin loads.
+3. Save it back. The plugin loads the next time **Just Dance launches** — GoldHEN reads
+   `plugins.ini` when the game starts, so **no PS4 restart is needed**. (If the game is already
+   running, fully close it and relaunch so it starts a fresh process.)
 
 ### 1.3 — Register your console (run the Minter once)
 
@@ -87,8 +89,10 @@ you never open the Minter again.
      ```js
      copy(localStorage.getItem('authToken'))
      ```
-     (To just see it instead, run `localStorage.getItem('authToken')` — it's the long `ey…`
-     value with two dots in it.)
+     (To just see it instead, run `localStorage.getItem('authToken')`. It's one long value — it
+     may be a JWT starting `ey…`, or a long string of hex split into sections by dots. Either shape
+     is fine; just copy the whole thing exactly as-is. The `copy(...)` command above handles it
+     regardless.)
    - Paste the token into a plain text file named **exactly** `jdmo_authtoken.txt` — **just the
      token on one line**, no quotes, no spaces, no blank line after it.
 
@@ -159,9 +163,10 @@ the console and hands it to your phone over a small web page. Full details are i
    /data/GoldHEN/plugins/jdmo_npfix.prx
    /data/GoldHEN/plugins/jdpair.prx
    ```
-3. Save and **restart the PS4**, then launch **Just Dance 2021 once**. On this first run the plugin
-   generates the certificate it will use. You can confirm in `/data/jdpair.log` — look for
-   `certs: generated and saved`, `bind :443 OK`, and `http: up on :80`.
+3. Save it. **No PS4 restart needed** — just launch **Just Dance 2021 once** (fully close it first
+   if it's already running). On this first run the plugin generates the certificate it will use.
+   You can confirm in `/data/jdpair.log` — look for `certs: generated and saved`, `bind :443 OK`,
+   and `http: up on :80`.
 
 ### 2.2 — Install the certificate on your phone
 

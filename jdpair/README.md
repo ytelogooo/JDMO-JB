@@ -33,7 +33,8 @@ into the `.prx`.
    /data/GoldHEN/plugins/jdmo_npfix.prx
    /data/GoldHEN/plugins/jdpair.prx
    ```
-3. Restart the PS4 and launch Just Dance **once** — on this first run the plugin generates its
+3. Launch Just Dance **once** (no PS4 restart needed — GoldHEN reads `plugins.ini` at game launch;
+   fully close the game first if it's already running). On this first run the plugin generates its
    certificate (`certs: generated and saved` in `/data/jdpair.log`).
 4. On the phone, open **`http://<console-ip>/`** in a browser and install the certificate it offers
    (iOS profile, or the raw cert on Android), then trust it. Point the phone's DNS at the PS4.
