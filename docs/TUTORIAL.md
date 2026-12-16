@@ -17,8 +17,8 @@ You must finish Part 1 first. Part 2 does nothing on its own.
 
 | File | Part | What it is |
 | --- | --- | --- |
-| `jdmo_npfix.prx` | 1 | In‑game plugin that clears the PSN error and connects to JDMO (release download) |
-| `jdmo_minter.pkg` | 1 | The console‑login app (release download; see Step 1.3) |
+| `jdmo_npfix.prx` | 1 | In‑game plugin that clears the PSN error, connects to JDMO, and **refreshes your login itself on every launch** (release download) |
+| `jdmo_minter.pkg` | 1 | The console‑login app — **run once** to register this console (release download; see Step 1.3) |
 | `jdpair.prx` | 2 | The phone‑pairing plugin (release download; see [`jdpair/README.md`](../jdpair/README.md)) |
 | This file | — | The tutorial |
 
@@ -72,10 +72,11 @@ throwing the online/PSN error and talks to JDMO instead.
    ```
 3. Save it back and **restart the PS4** so the plugin loads.
 
-### 1.3 — Install the Minter app + log your console in
+### 1.3 — Register your console (run the Minter once)
 
-The **JDMO Minter** is a home‑screen app that signs your console into JDMO and saves a fresh
-"ticket" the game needs. After a one‑time setup it does this automatically every launch.
+The **JDMO Minter** is a home‑screen app that registers this console with JDMO. You run it
+**one time**. After that, the npfix plugin logs you in by itself every time you launch the game —
+you never open the Minter again.
 
 1. Install **`jdmo_minter.pkg`** like any homebrew (GoldHEN **Debug Settings → Package Installer**,
    or your usual installer). You'll get a **JDMO Minter** app on the home screen.
@@ -93,43 +94,51 @@ The **JDMO Minter** is a home‑screen app that signs your console into JDMO and
 
 3. Over FTP, copy `jdmo_authtoken.txt` into **`/data/`** (so it's `/data/jdmo_authtoken.txt`).
 
-4. Launch **JDMO Minter**. On this first run it uses that token to **register a passkey that lives
-   on your PS4**, and you'll see "passkey registered on this PS4", then "fresh ticket saved —
-   launch Just Dance now!", and it returns to the home screen.
+4. Launch **JDMO Minter**. On this run it uses that token to **register a passkey that lives on your
+   PS4**, and you'll see "passkey registered on this PS4", then "fresh ticket saved — launch Just
+   Dance now!", and it returns to the home screen. **This is the only time you run it.**
 
-> **What just happened (and why you only copy the token once):**
-> The Minter turns your console into its own login device. On the **first** run it uses the token
-> above to register a **software passkey** with JDMO — it generates a key *on the PS4* and saves it
-> as `/data/jdmo_pk.bin` (+ `jdmo_cred.bin`, `jdmo_uh.txt`). From then on, **every** run logs in
-> with that passkey (no browser, no token, no captcha), pulls a fresh login token, and saves a
-> fresh game ticket to `/data/jdmo_ticket.txt` that the game reads. So after this one setup you
-> **never touch the website or the token again** — just run the Minter before you play.
+> **What just happened (and why this is the only time you touch the website or the Minter):**
+> The Minter turns your console into its own login device. It uses the token above to register a
+> **software passkey** with JDMO — it generates a key *on the PS4* and saves it as
+> `/data/jdmo_pk.bin` (+ `jdmo_cred.bin`, `jdmo_uh.txt`). That key never leaves the console.
+>
+> From then on, **npfix itself** does the login: every time you launch Just Dance, the plugin uses
+> that passkey to log in (no browser, no token, no captcha), pulls a fresh login token, and fetches
+> a fresh game ticket — all inside the game. So after this one registration you **never run the
+> Minter, visit the website, or copy a token again.**
 >
 > The token from step 2 **expires**, but that only matters for this one-time registration. If you
-> ever need to re-register (e.g. you wipe `/data/` or reinstall), grab a fresh token the same way.
-> If a run ever fails, check `/data/jdmo_minter.log`.
+> ever need to re-register (e.g. you wipe `/data/` or reinstall), grab a fresh token the same way
+> and run the Minter once more. Minter log: `/data/jdmo_minter.log`.
 
 ### 1.4 — Confirm online
 
 Launch **Just Dance 2021 → World Dance Floor**. You should be online as your JDMO name, with
 **no PSN error**. If this works, Part 1 is done.
 
-> Everyday use from now on: run **JDMO Minter** (a couple of seconds, closes itself), then
-> launch Just Dance. No token or PC ever again.
+> **Everyday use from now on: just launch Just Dance.** npfix refreshes your login automatically at
+> launch — no Minter, no token, no PC, ever again. You can confirm it worked in `/data/jdmo_npfix.log`:
+> look for `login/start status 0x...c8` (200) → `login/finish status 0x...c8` → `passkey: fresh token
+> written`. (`0xc8` = 200.)
 
-### 1.5 — (Optional) Choose your in‑game name
+### 1.5 — Choose your in‑game name
 
-By default you show up on the JDMO scoreboard under a built‑in name. You can pick your own, two ways
-(both write the same file, `/data/jdmo_name.txt`, which npfix reads at launch):
+Until you set one, you show up on the JDMO scoreboard as **`JDMOPlayer`** — the same as everyone
+else who skipped this step, so it's worth picking your own. You can set it two ways (both write the
+same file, `/data/jdmo_name.txt`, which npfix reads at launch):
 
 - **From your phone (easiest):** once the Part 2 pairing plugin is installed, open
-  **`http://<your-PS4-IP>/name`** in a browser, type a name, and tap Save.
+  **`http://<your-PS4-IP>/`** in a browser. If you haven't set a name yet you'll see a yellow
+  reminder; tap through to the name form (or go straight to **`http://<your-PS4-IP>/name`**), type a
+  name, and tap Save. The reminder disappears once a name is saved.
 - **By FTP:** create a text file named **exactly** `jdmo_name.txt` with your name on one line, and
   copy it into **`/data/`**.
 
 Rules (these are PlayStation's own online‑ID limits): up to **16 characters**, letters/numbers/`-`/`_`
 only. **Relaunch Just Dance** for a change to take effect; confirm in `/data/jdmo_npfix.log` (a line
-like `name: using <yourname>`). Skip this and the built‑in default is used.
+like `name: using <yourname>`). Skip this and you stay `JDMOPlayer` — the log will say so with a
+`name: REMINDER ...` line.
 
 ---
 
@@ -202,8 +211,16 @@ else is forwarded normally.
 ## Troubleshooting
 
 - **Still PSN error in‑game:** Part 1 isn't fully working. Re‑check the JDMO base setup
-  (c0llydoll.com/tutorial), that `jdmo_npfix.prx` is in `plugins.ini`, and run the Minter again.
-  Minter log: `/data/jdmo_minter.log`.
+  (c0llydoll.com/tutorial) and that `jdmo_npfix.prx` is in `plugins.ini`. Then open
+  `/data/jdmo_npfix.log` and look at the auto‑login lines:
+  - `hrand 0x...` should be **0 or positive**. If it's a big `0xffff...` value, `libSceRandom`
+    didn't load — send the log.
+  - `login/start status` / `login/finish status` should both be `0xc8` (200). If `login/finish`
+    is `0x19a` (410) or similar, your passkey registration has lapsed — **run the Minter once more**
+    (Step 1.3) to re‑register, then relaunch the game.
+  - If you see `passkey: none registered`, the passkey files are missing (e.g. `/data/` was wiped) —
+    re‑run the Minter (Step 1.3). npfix will fall back to any existing `/data/jdmo_ticket.txt` in the
+    meantime. Minter log: `/data/jdmo_minter.log`.
 - **Phone won't pair:** check the pairing plugin's log on the PS4 at **`/data/jdpair.log`**. A
   healthy run shows `certs: ... ` (generated or loaded), `bind :53 OK`, `bind :443 OK`,
   `tls: up on :443 - ready!`, and `http: up on :80`, then `tls:` lines when you pair. Send that
