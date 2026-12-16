@@ -1,0 +1,154 @@
+name: build
+
+# Builds jdmo_npfix.prx, jdpair.prx and jdmo_minter.pkg on GitHub's runners.
+# - On every push / PR: builds all three and uploads them as workflow artifacts.
+# - On a tag push (v*): also attaches them to the GitHub Release for that tag.
+#
+# Mirrors the local build.bat steps on Linux using the OpenOrbis toolchain's
+# Linux binaries (bin/linux/create-fself, PkgTool.Core, create-gp4) + the GoldHEN
+# Plugins SDK built from source. No Windows / no local PC needed.
+#
+# NOTE: OO_VERSION below pins the OpenOrbis toolchain release. If a step fails on
+# first run, the Actions log will say which one — the two most likely to need a
+# nudge are the toolchain download URL (asset name) and the PkgTool .NET runtime.
+
+on:
+  push:
+    branches: [ main, ci ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, ci ]
+  workflow_dispatch:
+
+env:
+  OO_VERSION: v0.5.4          # OpenOrbis PS4 Toolchain release to use
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang / lld / .NET runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm dotnet-runtime-8.0 || \
+          sudo apt-get install -y clang lld llvm dotnet-runtime-6.0
+          clang --version
+
+      - name: Fetch OpenOrbis PS4 Toolchain
+        run: |
+          set -e
+          mkdir -p "$HOME/OpenOrbisSDK"
+          # The release ships a tarball of the whole toolchain (bin/linux, include, lib, link.x, scripts).
+          curl -fL -o /tmp/oo.tar.gz \
+            "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/${OO_VERSION}/${OO_VERSION}.tar.gz"
+          tar -xzf /tmp/oo.tar.gz -C "$HOME/OpenOrbisSDK"
+          chmod +x "$HOME/OpenOrbisSDK/bin/linux/"* || true
+          echo "OO_PS4_TOOLCHAIN=$HOME/OpenOrbisSDK" >> "$GITHUB_ENV"
+          echo "$HOME/OpenOrbisSDK/bin/linux" >> "$GITHUB_PATH"
+          # Let the EOL-targeted PkgTool.Core run on whatever .NET is installed.
+          echo "DOTNET_ROLL_FORWARD=LatestMajor" >> "$GITHUB_ENV"
+
+      - name: Build GoldHEN Plugins SDK (crtprx.o + libGoldHEN_Hook.a)
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK "$HOME/ghsdk"
+          make -C "$HOME/ghsdk"
+          echo "GOLDHEN_SDK=$HOME/ghsdk" >> "$GITHUB_ENV"
+          ls -l "$HOME/ghsdk/build/crtprx.o" "$HOME/ghsdk/libGoldHEN_Hook.a"
+
+      # ---- jdmo_npfix.prx ----
+      - name: Build jdmo_npfix
+        run: |
+          set -e
+          OO="$OO_PS4_TOOLCHAIN"; GH="$GOLDHEN_SDK"
+          cd jdmo_npfix
+          rm -rf build && mkdir build
+          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -D__FINAL__=1 -D__USE_PRINTF__ \
+            -isysroot "$OO" -isystem "$OO/include" -I"$GH/include" -I. -c -o build/main.o source/main.c
+          ld.lld -m elf_x86_64 -pie --script "$OO/link.x" -e _init --eh-frame-hdr \
+            -L"$OO/lib" -L"$GH" "$GH/build/crtprx.o" build/main.o \
+            -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -o build/jdmo_npfix.elf
+          create-fself -in build/jdmo_npfix.elf --out build/jdmo_npfix.oelf --lib jdmo_npfix.prx --paid 0x3800000000000011
+          test -f jdmo_npfix.prx || cp build/jdmo_npfix.prx jdmo_npfix.prx 2>/dev/null || true
+          ls -l jdmo_npfix.prx
+
+      # ---- jdpair.prx (mbedTLS files WITHOUT the GoldHEN include path; only main.c gets it) ----
+      - name: Build jdpair
+        run: |
+          set -e
+          OO="$OO_PS4_TOOLCHAIN"; GH="$GOLDHEN_SDK"
+          cd jdpair
+          rm -rf build && mkdir build
+          BASE="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -isysroot $OO -isystem $OO/include -c"
+          for f in source/*.c; do
+            n=$(basename "$f" .c)
+            if [ "$n" = "main" ]; then
+              clang $BASE -I"$GH/include" -I. -Imbedtls_include -Isource -o "build/$n.o" "$f"
+            else
+              clang $BASE -Imbedtls_include -Imbedtls_library -o "build/$n.o" "$f"
+            fi
+          done
+          ld.lld -m elf_x86_64 -pie --script "$OO/link.x" -e _init --eh-frame-hdr \
+            -L"$OO/lib" -L"$GH" "$GH/build/crtprx.o" build/*.o \
+            -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -lSceRandom -o build/jdpair.elf
+          create-fself -in build/jdpair.elf --out build/jdpair.oelf --lib jdpair.prx --paid 0x3800000000000011
+          test -f jdpair.prx || cp build/jdpair.prx jdpair.prx 2>/dev/null || true
+          ls -l jdpair.prx
+
+      # ---- jdmo_minter.pkg ----
+      - name: Build jdmo_minter
+        run: |
+          set -e
+          OO="$OO_PS4_TOOLCHAIN"
+          cd jdmo_minter
+          rm -rf build && mkdir build
+          CDEFS="-DuECC_SUPPORTS_SHA256=1"
+          for f in *.c; do
+            clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables $CDEFS \
+              -I"$OO/include" -I"$OO/include/c++/v1" -c -o "build/$(basename "$f" .c).o" "$f"
+          done
+          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables $CDEFS \
+            -I"$OO/include" -I"$OO/include/c++/v1" -c -o build/uECC.o uecc/uECC.c
+          ld.lld -m elf_x86_64 -pie --script "$OO/link.x" --eh-frame-hdr -o build/jdmo_minter.elf \
+            -L"$OO/lib" -lc -lkernel -lSceNet -lSceSsl -lSceHttp -lSceSysmodule -lSceSystemService -lSceRandom \
+            "$OO/lib/crt1.o" build/*.o
+          create-fself -in build/jdmo_minter.elf --out build/jdmo_minter.oelf --eboot eboot.bin --paid 0x3800000000000011
+          PT="PkgTool.Core"; TID=JDMO00100; CID=IV0000-JDMO00100_00-JDMOMINTER000100; VER=1.00
+          $PT sfo_new sce_sys/param.sfo
+          $PT sfo_setentry sce_sys/param.sfo APP_TYPE --type Integer --maxsize 4 --value 1
+          $PT sfo_setentry sce_sys/param.sfo APP_VER  --type Utf8 --maxsize 8  --value "$VER"
+          $PT sfo_setentry sce_sys/param.sfo ATTRIBUTE --type Integer --maxsize 4 --value 0
+          $PT sfo_setentry sce_sys/param.sfo CATEGORY --type Utf8 --maxsize 4 --value "gd"
+          $PT sfo_setentry sce_sys/param.sfo CONTENT_ID --type Utf8 --maxsize 48 --value "$CID"
+          $PT sfo_setentry sce_sys/param.sfo DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          $PT sfo_setentry sce_sys/param.sfo SYSTEM_VER --type Integer --maxsize 4 --value 0
+          $PT sfo_setentry sce_sys/param.sfo TITLE --type Utf8 --maxsize 128 --value "JDMO Minter"
+          $PT sfo_setentry sce_sys/param.sfo TITLE_ID --type Utf8 --maxsize 12 --value "$TID"
+          $PT sfo_setentry sce_sys/param.sfo VERSION --type Utf8 --maxsize 8 --value "$VER"
+          MODS=""; for m in sce_module/*; do [ -e "$m" ] && MODS="$MODS sce_module/$(basename "$m")"; done
+          create-gp4 -out pkg.gp4 --content-id="$CID" \
+            --files "eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png $MODS"
+          $PT pkg_build pkg.gp4 .
+          ls -l *.pkg
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdmo-jb-plugins
+          if-no-files-found: warn
+          path: |
+            jdmo_npfix/jdmo_npfix.prx
+            jdpair/jdpair.prx
+            jdmo_minter/*.pkg
+
+      - name: Attach to release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            jdmo_npfix/jdmo_npfix.prx
+            jdpair/jdpair.prx
+            jdmo_minter/*.pkg
