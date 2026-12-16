@@ -29,9 +29,9 @@
 attr_public const char *g_pluginName = "jdmo_npfix";
 attr_public const char *g_pluginDesc = "NP spoof + signin-state fix";
 attr_public const char *g_pluginAuth = "jdmo_npfix";
-attr_public uint32_t g_pluginVersion = 0x00000148;
+attr_public uint32_t g_pluginVersion = 0x00000149;
 
-#define FAKE_ONLINE_ID     "zenos"
+#define FAKE_ONLINE_ID     "JDMOPlayer"   /* default scoreboard name until the user sets their own */
 #define NAMEPATH           "/data/jdmo_name.txt"
 #define FAKE_ACCOUNT_BASE  0x0001000000000000ULL
 #define SCE_NP_STATE_SIGNED_IN 2
@@ -62,14 +62,15 @@ static SceNpAccountId fake_acct(int32_t u){ return FAKE_ACCOUNT_BASE | (uint64_t
 // value; overridden at load from /data/jdmo_name.txt if present. The name file can
 // be written by FTP, or from jdpair's web page at http://<console-ip>/name .
 static char g_online_id[SCE_NP_ONLINEID_MAX_LENGTH+1] = FAKE_ONLINE_ID;
+static int  g_name_is_default = 1;   // cleared once a valid custom name loads from NAMEPATH
 
 // Read /data/jdmo_name.txt (if any), trim surrounding whitespace, keep only the
 // characters PSN allows in an online ID (alnum, '-', '_'), clamp to 16 chars.
 static void load_online_id(void){
     int fd=open(NAMEPATH,O_RDONLY,0);
-    if(fd<0){ logcstr("name: using compiled default ",g_online_id); return; }
+    if(fd<0){ logcstr("name: REMINDER - no name set, scoreboard shows default ",g_online_id); return; }
     char raw[64]; int n=(int)read(fd,raw,sizeof(raw)-1); close(fd);
-    if(n<=0){ logcstr("name: file empty, using ",g_online_id); return; }
+    if(n<=0){ logcstr("name: REMINDER - name file empty, scoreboard shows default ",g_online_id); return; }
     raw[n]='\0';
     int s=0; while(raw[s]==' '||raw[s]=='\t'||raw[s]=='\r'||raw[s]=='\n') s++;
     char out[SCE_NP_ONLINEID_MAX_LENGTH+1]; int o=0;
@@ -80,8 +81,9 @@ static void load_online_id(void){
         if(ok) out[o++]=c;
     }
     out[o]='\0';
-    if(o==0){ logcstr("name: no valid chars, using ",g_online_id); return; }
+    if(o==0){ logcstr("name: REMINDER - no valid chars, scoreboard shows default ",g_online_id); return; }
     memcpy(g_online_id,out,o+1);
+    g_name_is_default = 0;
     logcstr("name: using ",g_online_id);
 }
 
@@ -677,7 +679,7 @@ static void try_install_auth(void){
 
 int32_t attr_public plugin_load(int32_t argc, const char *argv[]){
     (void)argc;(void)argv;
-    logs("=== jdmo_npfix v1.48 (auto token refresh via on-console passkey) ===\n");
+    logs("=== jdmo_npfix v1.49 (auto token refresh; default name JDMOPlayer) ===\n");
     load_online_id();
     int hmgr=0,hweb=0,hhttp=0;
     sys_dynlib_load_prx("libSceNpManager.sprx",&hmgr);
