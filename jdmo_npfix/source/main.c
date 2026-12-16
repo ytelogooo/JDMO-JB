@@ -17,8 +17,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include "webauthn.h"
 
 #include "plugin_common.h"
 #include "Common.h"
@@ -27,7 +29,7 @@
 attr_public const char *g_pluginName = "jdmo_npfix";
 attr_public const char *g_pluginDesc = "NP spoof + signin-state fix";
 attr_public const char *g_pluginAuth = "jdmo_npfix";
-attr_public uint32_t g_pluginVersion = 0x00000147;
+attr_public uint32_t g_pluginVersion = 0x00000148;
 
 #define FAKE_ONLINE_ID     "zenos"
 #define NAMEPATH           "/data/jdmo_name.txt"
@@ -396,6 +398,8 @@ int  (*sceHttpDeleteRequest)(int);
 int  (*sceHttpsDisableOption)(int,uint32_t);   // turn off strict cert verify on our template
 int  (*sceHttpSetNonblock)(int,int);           // force our template to blocking I/O
 int  (*sceHttpsSetSslCallback)(int,void*,void*); // PS4 HTTPS needs an SSL cb to proceed
+int32_t (*sceHttpSetRequestContentLength)(int32_t,uint64_t);  // explicit POST body length
+int  (*sceRandomGetRandomNumber)(void*,uint64_t);             // CSPRNG for passkey signing
 // accept-all SSL callback: return 0 to continue the handshake regardless of verify result
 static int jdmo_ssl_cb(int verifyError, void* const sslCert[], int certNum, void* userArg){
     (void)verifyError;(void)sslCert;(void)certNum;(void)userArg; return 0;
@@ -407,10 +411,99 @@ int sceHttpInit_hook(int a,int b,uint64_t c){
     if(r>0 && g_game_http_ctx<0){ g_game_http_ctx=r; loghex("captured game http ctx id",(uint64_t)(uint32_t)r); }
     return r;
 }
+// ============================================================================
+// Passkey login -> fresh Hub token. Lets npfix refresh /data/jdmo_authtoken.txt
+// itself each boot (via the software passkey the Minter app registered once), so
+// the Minter no longer has to be launched before every session. Reuses the same
+// game HTTP context + SSL callback as the get-ticket path below.
+// ============================================================================
+#define JDMO_HUB_URL      "https://hub-api.c0llydoll.com"
+#define JDMO_LOGIN_START  JDMO_HUB_URL "/passkeys/v1/login/start"
+#define JDMO_LOGIN_FIN    JDMO_HUB_URL "/passkeys/v1/login/finish"
+#define JDMO_PK_PATH      "/data/jdmo_pk.bin"
+#define JDMO_CRED_PATH    "/data/jdmo_cred.bin"
+#define JDMO_UH_PATH      "/data/jdmo_uh.txt"
+#define JDMO_ORIGIN_URL   "https://c0llydoll.com"
+#define JDMO_RPID_DEFAULT "c0llydoll.com"
+
+// flat JSON string grab: value right after `key` up to the next quote
+static int pk_jstr(const char* src, const char* key, char* out, int outsz){
+    const char* p = find_sub(src, key); if(!p) return 0; p += strlen(key);
+    int o=0; while(*p && *p!='\"' && o<outsz-1) out[o++]=*p++; out[o]=0; return o;
+}
+// RNG hook the WebAuthn authenticator uses for ECDSA signing
+static int npfix_wa_rng(uint8_t* d, unsigned n){
+    unsigned off=0; while(off<n){ unsigned c=(n-off)>64?64:(n-off); if(sceRandomGetRandomNumber) sceRandomGetRandomNumber(d+off,c); off+=c; } return 1;
+}
+// one request over a ready template; method "GET"/"POST". returns HTTP status, body in resp.
+static int pk_http(int tmpl, const char* method, const char* url, const char* body, int blen, char* resp, int rsz){
+    int conn = sceHttpCreateConnectionWithURL(tmpl, url, 1);
+    int req  = (conn>=0) ? sceHttpCreateRequestWithURL2(conn, method, url, (body&&blen>0)?(uint64_t)blen:0) : -1;
+    int status=0;
+    if(req>=0){
+        if(body&&blen>0) sceHttpAddRequestHeader(req,"Content-Type","application/json",0);
+        sceHttpAddRequestHeader(req,"Accept","application/json",0);
+        if(sceHttpSetRequestContentLength) sceHttpSetRequestContentLength(req,(body&&blen>0)?(uint64_t)blen:0);
+        int sr = (body&&blen>0) ? sceHttpSendRequest(req, body, (uint64_t)blen) : sceHttpSendRequest(req, NULL, 0);
+        sceHttpGetStatusCode(req, &status);
+        if(sr>=0){ int total=0; while(total<rsz-1){ int n=sceHttpReadData(req,resp+total,(uint64_t)(rsz-1-total)); if(n<=0)break; total+=n; } resp[total]=0; }
+        else resp[0]=0;
+    }
+    if(req>=0) sceHttpDeleteRequest(req);
+    if(conn>=0) sceHttpDeleteConnection(conn);
+    return status;
+}
+// If a passkey is registered, log in and write a fresh token to JDMO_AUTHTOKEN_PATH.
+// No-op (leaves the existing token file untouched) when no passkey exists.
+static void jdmo_passkey_refresh(void){
+    if(g_game_http_ctx < 0) return;
+    uint8_t priv[32], cred[32]; char uh[256]={0};
+    { int fd=open(JDMO_PK_PATH,O_RDONLY,0); if(fd<0){ logs("passkey: none registered -> using existing token\n"); return; } int n=read(fd,priv,32); close(fd); if(n!=32){ logs("passkey: pk short\n"); return; } }
+    { int fd=open(JDMO_CRED_PATH,O_RDONLY,0); if(fd<0){ logs("passkey: no cred\n"); return; } int n=read(fd,cred,32); close(fd); if(n!=32){ logs("passkey: cred short\n"); return; } }
+    { int fd=open(JDMO_UH_PATH,O_RDONLY,0); if(fd>=0){ int n=read(fd,uh,sizeof(uh)-1); close(fd); if(n>0)uh[n]=0; } }
+    if(!sceHttpCreateTemplate||!sceHttpCreateConnectionWithURL||!sceHttpCreateRequestWithURL2||
+       !sceHttpAddRequestHeader||!sceHttpSendRequest||!sceHttpGetStatusCode||!sceHttpReadData){ logs("passkey: http symbols missing\n"); return; }
+    int tmpl = sceHttpCreateTemplate(g_game_http_ctx, "jdmo_npfix/1.0", 2 /*HTTP_1_1*/, 1);
+    if(tmpl<0){ logs("passkey: template create failed\n"); return; }
+    if(sceHttpSetNonblock)    sceHttpSetNonblock(tmpl, 0);
+    if(sceHttpsDisableOption) sceHttpsDisableOption(tmpl, 0x3D);
+    if(sceHttpsSetSslCallback) sceHttpsSetSslCallback(tmpl, (void*)jdmo_ssl_cb, 0);
+
+    static char resp[16384];
+    int st = pk_http(tmpl, "POST", JDMO_LOGIN_START, NULL, 0, resp, sizeof(resp));
+    loghex("passkey: login/start status", (uint64_t)(uint32_t)st);
+    if(st==200){
+        char challengeId[128]={0}, challenge[256]={0}, rpId[128]={0};
+        pk_jstr(resp, "\"challengeId\":\"", challengeId, sizeof(challengeId));
+        pk_jstr(resp, "\"challenge\":\"",   challenge,   sizeof(challenge));
+        if(!pk_jstr(resp, "\"rpId\":\"", rpId, sizeof(rpId))){ const char* d=JDMO_RPID_DEFAULT; int i=0; while(d[i]){rpId[i]=d[i];i++;} rpId[i]=0; }
+        if(challengeId[0] && challenge[0]){
+            static char respjson[4096];
+            int rl = wa_assertion_response(challenge, JDMO_ORIGIN_URL, rpId, priv, cred, 32, uh[0]?uh:(const char*)0, respjson, sizeof(respjson));
+            if(rl>0){
+                static char reqbody[6144];
+                int bl = snprintf(reqbody, sizeof(reqbody), "{\"challengeId\":\"%s\",\"response\":%s,\"isTauri\":false}", challengeId, respjson);
+                st = pk_http(tmpl, "POST", JDMO_LOGIN_FIN, reqbody, bl, resp, sizeof(resp));
+                loghex("passkey: login/finish status", (uint64_t)(uint32_t)st);
+                if(st==200){
+                    char token[1200]={0};
+                    if(pk_jstr(resp, "\"token\":\"", token, sizeof(token))){
+                        int fd=open(JDMO_AUTHTOKEN_PATH, O_WRONLY|O_CREAT|O_TRUNC, 0777);
+                        if(fd>=0){ write(fd, token, strlen(token)); close(fd); logs("passkey: fresh token written\n"); }
+                        else logs("passkey: token write failed\n");
+                    } else logs("passkey: no token in login response\n");
+                }
+            } else logs("passkey: assertion build failed\n");
+        } else logs("passkey: login/start parse failed\n");
+    }
+    if(sceHttpDeleteTemplate) sceHttpDeleteTemplate(tmpl);
+}
+
 // Our get-ticket request classifies as "other" (host hub-api.c0llydoll.com matches no
 // forge/inject rule), so it passes through the hooks untouched -- no guard needed.
 static int jdmo_fetch_ticket(void){
     if(g_game_http_ctx < 0){ logs("JDMO fetch: game HTTP ctx not captured yet -> cannot mint (use ticket file)\n"); return 0; }
+    jdmo_passkey_refresh();   // refresh the Hub token via the stored passkey (no-op if none registered)
     int fd = open(JDMO_AUTHTOKEN_PATH, O_RDONLY, 0);
     if(fd < 0){ logs("JDMO authtoken MISSING: " JDMO_AUTHTOKEN_PATH "\n"); return 0; }
     int tn = read(fd, g_hubtoken, (int)sizeof(g_hubtoken)-1); close(fd);
@@ -580,7 +673,7 @@ static void try_install_auth(void){
 
 int32_t attr_public plugin_load(int32_t argc, const char *argv[]){
     (void)argc;(void)argv;
-    logs("=== jdmo_npfix v1.47 (configurable in-game name via /data/jdmo_name.txt) ===\n");
+    logs("=== jdmo_npfix v1.48 (auto token refresh via on-console passkey) ===\n");
     load_online_id();
     int hmgr=0,hweb=0,hhttp=0;
     sys_dynlib_load_prx("libSceNpManager.sprx",&hmgr);
@@ -602,6 +695,11 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[]){
     rslv(hhttp,"sceHttpsDisableOption",&sceHttpsDisableOption);
     rslv(hhttp,"sceHttpSetNonblock",&sceHttpSetNonblock);
     rslv(hhttp,"sceHttpsSetSslCallback",&sceHttpsSetSslCallback);
+    rslv(hhttp,"sceHttpSetRequestContentLength",&sceHttpSetRequestContentLength);
+    int hrand=0; sys_dynlib_load_prx("libSceRandom.sprx",&hrand);
+    loghex("hrand",(uint64_t)(uint32_t)hrand);
+    rslv(hrand,"sceRandomGetRandomNumber",&sceRandomGetRandomNumber);
+    wa_set_rng(npfix_wa_rng);   // arm the WebAuthn authenticator's RNG
     rslv(hmgr,"sceNpPollAsync",&sceNpPollAsync);
     rslv(hmgr,"sceNpCheckNpAvailabilityA",&sceNpCheckNpAvailabilityA);
     rslv(hmgr,"sceNpGetState",&sceNpGetState);
