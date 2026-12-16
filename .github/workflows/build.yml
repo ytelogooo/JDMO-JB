@@ -27,6 +27,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm
+          # PkgTool.Core bundles an older .NET runtime that needs libssl.so.1.1 (dropped from newer Ubuntu)
+          curl -fL -o /tmp/libssl1.1.deb http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+          sudo dpkg -i /tmp/libssl1.1.deb || sudo apt-get -f install -y
           clang --version | head -1
           dotnet --version || echo "dotnet (preinstalled) not found - only the .pkg step needs it"
 
