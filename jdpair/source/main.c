@@ -51,7 +51,7 @@
 attr_public const char *g_pluginName = "jdpair";
 attr_public const char *g_pluginDesc = "JD Controller pairing redirect -> JDMO";
 attr_public const char *g_pluginAuth = "c0lly";
-attr_public uint32_t g_pluginVersion = 0x00000202;   /* 2.02: fix .mobileconfig (build from CA PEM, no mbedTLS re-parse of the name-constrained CA) */
+attr_public uint32_t g_pluginVersion = 0x00000203;   /* 2.03: name reminder banner + default name JDMOPlayer */
 
 /* ---- config ---- */
 #define REDIRECT_HOST   "prod.just-dance.com"
@@ -424,6 +424,23 @@ static const char *HTML_HEAD =
     "<!doctype html><meta name=viewport content=\"width=device-width,initial-scale=1\">"
     "<title>JD Pairing</title><body style=\"font-family:-apple-system,system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem;line-height:1.5\">";
 
+#define DEFAULT_NAME "JDMOPlayer"   /* keep in sync with jdmo_npfix FAKE_ONLINE_ID */
+
+/* true if the user has saved a real in-game name (file present with usable chars) */
+static int name_is_set(char *out /* >=17, may be NULL */){
+    char raw[64]={0}; size_t cl=0;
+    if(read_file(NAMEPATH,(unsigned char*)raw,sizeof(raw),&cl)!=0){ if(out)out[0]=0; return 0; }
+    char cur[17]; int o=sanitize_name(raw,cur);
+    if(out){ for(int i=0;i<17;i++) out[i]=cur[i]; }
+    return o>0;
+}
+
+/* warning banner prompting the user to pick a name; empty string once one is set */
+static const char *NAME_REMINDER =
+    "<p style=\"background:#fff3cd;border:1px solid #ffe69c;border-radius:.5rem;padding:.6rem .8rem;color:#664d03;margin:.5rem 0\">"
+    "\xE2\x9A\xA0 You haven't set a name yet \xE2\x80\x94 you'll show up as <b>" DEFAULT_NAME "</b> on the scoreboard, "
+    "same as everyone else who skipped this. Pick your own below so friends can tell you apart.</p>";
+
 static void http_handle(int cfd){
     char req[1024]; int n=recv(cfd, req, sizeof(req)-1, 0); if(n<=0){ close(cfd); return; } req[n]=0;
     /* first line: METHOD PATH ... */
@@ -468,32 +485,36 @@ static void http_handle(int cfd){
             }
         } else {
             /* show the form, prefilled with the current name if one is set */
-            char raw[64]={0}; size_t cl=0; read_file(NAMEPATH,(unsigned char*)raw,sizeof(raw),&cl);
-            char cur[17]; sanitize_name(raw, cur);
-            char body[1024]; snprintf(body,sizeof(body),
-                "%s<h2>Set your in-game name</h2>"
+            char cur[17]; int have=name_is_set(cur);
+            char body[1400]; snprintf(body,sizeof(body),
+                "%s%s<h2>Set your in-game name</h2>"
                 "<form action=\"/name\" method=\"get\">"
                 "<input name=\"n\" maxlength=\"16\" autocapitalize=\"off\" autocorrect=\"off\" spellcheck=\"false\" value=\"%s\" placeholder=\"your name\" style=\"font-size:1.1rem;padding:.4rem\">"
                 " <button type=\"submit\" style=\"font-size:1.1rem;padding:.4rem .8rem\">Save</button></form>"
                 "<p style=\"color:#666;font-size:.9em\">Up to 16 characters: letters, numbers, - and _. Relaunch Just Dance for a change to take effect. "
                 "(You can also set it by FTP'ing the name into <code>/data/jdmo_name.txt</code>.)</p>"
-                "<p><a href=\"/\">&larr; back</a></p>", HTML_HEAD, cur);
+                "<p><a href=\"/\">&larr; back</a></p>", HTML_HEAD, have?"":NAME_REMINDER, have?cur:"");
             http_send_html(cfd, body);
         }
     } else {
-        http_send_html(cfd,
+        int have=name_is_set(NULL);
+        char body[2048]; snprintf(body,sizeof(body),
             "<!doctype html><meta name=viewport content=\"width=device-width,initial-scale=1\">"
             "<title>JD Pairing</title><body style=\"font-family:-apple-system,system-ui,sans-serif;max-width:34rem;margin:2rem auto;padding:0 1rem;line-height:1.5\">"
             "<h2>JD Pairing</h2>"
             "<h3>1. Install this console's certificate</h3>"
             "<p><b>iPhone / iPad:</b> tap <a href=\"/ca.mobileconfig\">Install profile</a>, "
-            "then open <b>Settings &rsaquo; General &rsaquo; VPN &amp; Device Management</b> and install “JD Pairing CA”. "
+            "then open <b>Settings &rsaquo; General &rsaquo; VPN &amp; Device Management</b> and install \xE2\x80\x9CJD Pairing CA\xE2\x80\x9D. "
             "Finally turn it on in <b>Settings &rsaquo; General &rsaquo; About &rsaquo; Certificate Trust Settings</b>.</p>"
             "<p><b>Android / other:</b> download <a href=\"/ca.pem\">the certificate</a> and install it as a CA certificate "
             "(Settings &rsaquo; Security &rsaquo; Encryption &amp; credentials &rsaquo; Install a certificate &rsaquo; CA certificate).</p>"
             "<p style=\"color:#666;font-size:.9em\">This certificate is unique to this console and only vouches for Just Dance pairing traffic.</p>"
-            "<h3>2. Set your in-game name (optional)</h3>"
-            "<p><a href=\"/name\">Choose the name shown on the JDMO scoreboard</a>.</p>");
+            "<h3>2. Set your in-game name</h3>"
+            "%s"
+            "<p><a href=\"/name\">%s</a>.</p>",
+            have?"":NAME_REMINDER,
+            have?"Change the name shown on the JDMO scoreboard":"Choose the name shown on the JDMO scoreboard");
+        http_send_html(cfd, body);
     }
     close(cfd);
 }
@@ -623,7 +644,7 @@ static void detect_self_ip(void) {
 
 static void *boot_thread(void *arg) {
     (void)arg;
-    logln("=== jdpair plugin starting (v2.02) ===");
+    logln("=== jdpair plugin starting (v2.03) ===");
     sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM);   /* so sceRandomGetRandomNumber works */
     detect_self_ip();
     logf("console IP = %s", g_self_ip);
