@@ -402,7 +402,7 @@ int  (*sceHttpSetNonblock)(int,int);           // force our template to blocking
 int  (*sceHttpsSetSslCallback)(int,void*,void*); // PS4 HTTPS needs an SSL cb to proceed
 int32_t (*sceHttpSetRequestContentLength)(int32_t,uint64_t);  // explicit POST body length
 int  (*sceRandomGetRandomNumber)(void*,uint64_t);             // CSPRNG for passkey signing
-extern int sceSysmoduleLoadModule(uint16_t id);               // -lSceSysmodule; loads libSceRandom (0x00BA)
+int  (*sceSysmoduleLoadModule)(uint16_t);                     // resolved at runtime (NOT a link import); loads libSceRandom (0x00BA)
 // accept-all SSL callback. PS4 invokes it as (libsslCtxId, verifyErr, sslCert[], certNum, userArg)
 // and expects a RETURN OF 1 to continue the handshake despite a verify error -- returning 0
 // ABORTS it (that was the v1.49 bug: TLS to hub-api failed with 0x8095f006). Mirrors the
@@ -788,8 +788,9 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[]){
     rslv(hhttp,"sceHttpSetNonblock",&sceHttpSetNonblock);
     rslv(hhttp,"sceHttpsSetSslCallback",&sceHttpsSetSslCallback);
     rslv(hhttp,"sceHttpSetRequestContentLength",&sceHttpSetRequestContentLength);
-    int rmod = sceSysmoduleLoadModule(0x00BA /*ORBIS_SYSMODULE_RANDOM*/);  // load libSceRandom first (v1.49 bug: sys_dynlib_load_prx alone returned handle 0)
-    loghex("sysmodule RANDOM ret",(uint64_t)(uint32_t)rmod);
+    int hsm=0; sys_dynlib_load_prx("libSceSysmodule.sprx",&hsm);
+    rslv(hsm,"sceSysmoduleLoadModule",&sceSysmoduleLoadModule);
+    if(sceSysmoduleLoadModule){ int rmod=sceSysmoduleLoadModule(0x00BA /*ORBIS_SYSMODULE_RANDOM*/); loghex("sysmodule RANDOM ret",(uint64_t)(uint32_t)rmod); }
     int hrand=0; sys_dynlib_load_prx("libSceRandom.sprx",&hrand);
     loghex("hrand",(uint64_t)(uint32_t)hrand);
     rslv(hrand,"sceRandomGetRandomNumber",&sceRandomGetRandomNumber);
