@@ -1,0 +1,123 @@
+name: build
+
+# Builds jdmo_npfix.prx and jdpair.prx on GitHub's runners.
+# - On every push / PR: builds and uploads them as workflow artifacts.
+# - On a published release (or a v* tag push): also attaches them to that release.
+# Mirrors the local build.bat steps on Linux (OpenOrbis Linux binaries + GoldHEN SDK from source).
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+env:
+  OO_VERSION: v0.5.4          # preferred OpenOrbis toolchain release (falls back to latest)
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install clang / lld / llvm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+          clang --version | head -1
+
+      - name: Fetch OpenOrbis PS4 Toolchain
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$HOME/oo"
+          ASSET=""
+          LATEST=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
+                   | python3 -c 'import sys,json;print(json.load(sys.stdin).get("tag_name",""))' || true)
+          for TAG in "${OO_VERSION}" "${LATEST}"; do
+            [ -z "$TAG" ] && continue
+            ASSET=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/${TAG}" \
+                    | python3 -c "import sys,json; d=json.load(sys.stdin); a=[x['browser_download_url'] for x in d.get('assets',[]) if x['name'].endswith(('.tar.gz','.tgz'))]; print(a[0] if a else '')" || true)
+            if [ -n "$ASSET" ]; then echo "using toolchain tag ${TAG}"; break; fi
+          done
+          echo "toolchain asset: $ASSET"
+          test -n "$ASSET"
+          curl -fL -o /tmp/oo.tar.gz "$ASSET"
+          tar -xzf /tmp/oo.tar.gz -C "$HOME/oo"
+          OO_ROOT=$(dirname "$(find "$HOME/oo" -name link.x | head -1)")
+          test -n "$OO_ROOT"
+          echo "toolchain root: $OO_ROOT"
+          chmod +x "$OO_ROOT/bin/linux/"* 2>/dev/null || true
+          echo "OO_PS4_TOOLCHAIN=$OO_ROOT" >> "$GITHUB_ENV"
+          echo "$OO_ROOT/bin/linux" >> "$GITHUB_PATH"
+
+      - name: Build GoldHEN Plugins SDK
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK "$HOME/ghsdk"
+          make -C "$HOME/ghsdk" all
+          ls -l "$HOME/ghsdk/libGoldHEN_Hook.a" "$HOME/ghsdk/build/crtprx.o"
+          echo "GOLDHEN_SDK=$HOME/ghsdk" >> "$GITHUB_ENV"
+
+      - name: Build jdmo_npfix.prx
+        run: |
+          set -e
+          OO="$OO_PS4_TOOLCHAIN"; GH="$GOLDHEN_SDK"
+          cd jdmo_npfix
+          rm -rf build && mkdir build
+          CDEFS="-DuECC_SUPPORTS_SHA256=1"
+          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -D__FINAL__=1 -D__USE_PRINTF__ \
+            -isysroot "$OO" -isystem "$OO/include" -I"$GH/include" -I. -c -o build/main.o source/main.c
+          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables $CDEFS \
+            -isysroot "$OO" -isystem "$OO/include" -I. -c -o build/webauthn.o webauthn.c
+          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables $CDEFS \
+            -isysroot "$OO" -isystem "$OO/include" -I. -c -o build/uECC.o uecc/uECC.c
+          ld.lld -m elf_x86_64 -pie --script "$OO/link.x" -e _init --eh-frame-hdr \
+            -L"$OO/lib" -L"$GH" "$GH/build/crtprx.o" build/main.o build/webauthn.o build/uECC.o \
+            -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -o build/jdmo_npfix.elf
+          create-fself -in=build/jdmo_npfix.elf -out=build/jdmo_npfix.oelf --lib=jdmo_npfix.prx --paid 0x3800000000000011
+          ls -l jdmo_npfix.prx
+
+      - name: Build jdpair.prx
+        run: |
+          set -e
+          OO="$OO_PS4_TOOLCHAIN"; GH="$GOLDHEN_SDK"
+          cd jdpair
+          rm -rf build && mkdir build
+          BASE="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -isysroot $OO -isystem $OO/include -c"
+          for f in source/*.c; do
+            n=$(basename "$f" .c)
+            if [ "$n" = "main" ]; then
+              clang $BASE -I"$GH/include" -I. -Imbedtls_include -Isource -o "build/$n.o" "$f"
+            else
+              clang $BASE -Imbedtls_include -Imbedtls_library -o "build/$n.o" "$f"
+            fi
+          done
+          ld.lld -m elf_x86_64 -pie --script "$OO/link.x" -e _init --eh-frame-hdr \
+            -L"$OO/lib" -L"$GH" "$GH/build/crtprx.o" build/*.o \
+            -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -lSceRandom -o build/jdpair.elf
+          create-fself -in=build/jdpair.elf -out=build/jdpair.oelf --lib=jdpair.prx --paid 0x3800000000000011
+          ls -l jdpair.prx
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdmo-jb-plugins
+          if-no-files-found: warn
+          path: |
+            jdmo_npfix/jdmo_npfix.prx
+            jdpair/jdpair.prx
+
+      - name: Attach to release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            jdmo_npfix/jdmo_npfix.prx
+            jdpair/jdpair.prx
