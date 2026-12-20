@@ -1,6 +1,7 @@
 # jdmo_npfix
 
-A GoldHEN plugin that lets Just Dance 2021 play online on JDMO without a PSN sign-in.
+The online sign-in part of JDMO-JB. It lets Just Dance 2021 play online on JDMO without a PSN
+sign-in.
 
 The game's PSN sign-in, auth-code and Web API calls are answered locally, so the game believes it is
 signed in. On first launch, the JDMO Hub token in /data/jdmo_authtoken.txt authorises registering a
@@ -18,5 +19,5 @@ Files in /data:
 - jdmo_name.txt: optional in-game name
 - jdmo_npfix.log: the log, with tokens, tickets, session keys and the public IP redacted
 
-To build, set up the tools as described in [BUILDING.md](../BUILDING.md) and run build.bat in this
-folder. ECDSA comes from [micro-ecc](uecc) (BSD-2-Clause).
+It is built into jdmo_jb.prx together with the pairing part; see [BUILDING.md](../BUILDING.md).
+ECDSA comes from [micro-ecc](uecc) (BSD-2-Clause).

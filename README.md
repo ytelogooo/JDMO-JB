@@ -17,8 +17,8 @@ more phones running the Just Dance Controller app, and pick the name shown on th
 
 ## Getting started
 
-Download jdmo_npfix.prx and jdpair.prx from the [latest release](https://github.com/ytelogooo/JDMO-JB/releases/latest),
-then follow the [setup guide](docs/TUTORIAL.md). It takes about ten minutes.
+Download jdmo_jb.prx from the [latest release](https://github.com/ytelogooo/JDMO-JB/releases/latest), then
+follow the [setup guide](docs/TUTORIAL.md). It takes about ten minutes.
 
 ## Safety
 
@@ -35,8 +35,8 @@ JDMO itself (accounts, the server, the base setup), ask the JDMO community at
 
 ## Building
 
-See [BUILDING.md](BUILDING.md). The [jdmo_npfix](jdmo_npfix) and [jdpair](jdpair) folders each have
-a short technical overview.
+See [BUILDING.md](BUILDING.md). The plugin has two parts, online sign-in in [jdmo_npfix](jdmo_npfix)
+and phone pairing in [jdpair](jdpair), and each folder has a short technical overview.
 
 ## Credits and license
 

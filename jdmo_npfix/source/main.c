@@ -1,5 +1,5 @@
 /*
- * jdmo_npfix - GoldHEN plugin for Just Dance 2021 (CUSA23976).
+ * Online sign-in part of JDMO-JB (see plugin/plugin.c).
  *
  * Lets the game play online on the JDMO community server without a PSN sign-in:
  *   - answers the game's PSN sign-in and auth calls locally,
@@ -19,15 +19,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "webauthn.h"
+#include "jdmo_jb.h"
 
 #include "plugin_common.h"
 #include "Common.h"
 #include "Detour.h"
-
-attr_public const char *g_pluginName = "jdmo_npfix";
-attr_public const char *g_pluginDesc = "JDMO online sign-in for Just Dance 2021";
-attr_public const char *g_pluginAuth = "JDMO-JB";
-attr_public uint32_t g_pluginVersion = 0x00000155;
 
 #define FAKE_ONLINE_ID                "JDMOPlayer"
 #define NAMEPATH                      "/data/jdmo_name.txt"
@@ -161,32 +157,32 @@ typedef int64_t (*gen_t)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
  * The game only needs these calls to succeed; JDMO does the real authentication.
  */
 
-int32_t (*sceNpCheckNpAvailabilityA)(int32_t, int32_t);
-int32_t (*sceNpGetState)(int32_t, int32_t *);
-int32_t (*sceNpGetOnlineId)(int32_t, SceNpOnlineId *);
-int32_t (*sceNpGetNpId)(int32_t, SceNpId *);
-int32_t (*sceNpGetAccountIdA)(int32_t, SceNpAccountId *);
-int32_t (*sceNpManagerIntGetSigninState)(int32_t, int32_t *);
-HOOK_INIT(sceNpCheckNpAvailabilityA);
-HOOK_INIT(sceNpGetState);
-HOOK_INIT(sceNpGetOnlineId);
-HOOK_INIT(sceNpGetNpId);
-HOOK_INIT(sceNpGetAccountIdA);
-HOOK_INIT(sceNpManagerIntGetSigninState);
+static int32_t (*sceNpCheckNpAvailabilityA)(int32_t, int32_t);
+static int32_t (*sceNpGetState)(int32_t, int32_t *);
+static int32_t (*sceNpGetOnlineId)(int32_t, SceNpOnlineId *);
+static int32_t (*sceNpGetNpId)(int32_t, SceNpId *);
+static int32_t (*sceNpGetAccountIdA)(int32_t, SceNpAccountId *);
+static int32_t (*sceNpManagerIntGetSigninState)(int32_t, int32_t *);
+static HOOK_INIT(sceNpCheckNpAvailabilityA);
+static HOOK_INIT(sceNpGetState);
+static HOOK_INIT(sceNpGetOnlineId);
+static HOOK_INIT(sceNpGetNpId);
+static HOOK_INIT(sceNpGetAccountIdA);
+static HOOK_INIT(sceNpManagerIntGetSigninState);
 static void logcap(const char *s, int *cnt) {
     if (*cnt < 40) {
         (*cnt)++;
         logs(s);
     }
 }
-int32_t sceNpCheckNpAvailabilityA_hook(int32_t a, int32_t b) {
+static int32_t sceNpCheckNpAvailabilityA_hook(int32_t a, int32_t b) {
     (void)a;
     (void)b;
     static int c = 0;
     logcap("CALL CheckNpAvailabilityA -> 0\n", &c);
     return 0;
 }
-int32_t sceNpGetState_hook(int32_t u, int32_t *s) {
+static int32_t sceNpGetState_hook(int32_t u, int32_t *s) {
     (void)u;
     if (s)
         *s = SCE_NP_STATE_SIGNED_IN;
@@ -194,12 +190,12 @@ int32_t sceNpGetState_hook(int32_t u, int32_t *s) {
     logcap("CALL GetState -> SIGNED_IN(2)\n", &c);
     return 0;
 }
-int32_t sceNpGetOnlineId_hook(int32_t u, SceNpOnlineId *p) {
+static int32_t sceNpGetOnlineId_hook(int32_t u, SceNpOnlineId *p) {
     (void)u;
     fill_oid(p);
     return 0;
 }
-int32_t sceNpGetNpId_hook(int32_t u, SceNpId *p) {
+static int32_t sceNpGetNpId_hook(int32_t u, SceNpId *p) {
     (void)u;
     if (p) {
         memset(p, 0, sizeof(*p));
@@ -207,13 +203,13 @@ int32_t sceNpGetNpId_hook(int32_t u, SceNpId *p) {
     }
     return 0;
 }
-int32_t sceNpGetAccountIdA_hook(int32_t u, SceNpAccountId *p) {
+static int32_t sceNpGetAccountIdA_hook(int32_t u, SceNpAccountId *p) {
     if (p)
         *p = fake_acct(u);
     return 0;
 }
 
-int32_t sceNpManagerIntGetSigninState_hook(int32_t userId, int32_t *state) {
+static int32_t sceNpManagerIntGetSigninState_hook(int32_t userId, int32_t *state) {
     (void)userId;
     if (state)
         *state = NP_MGR_SIGNIN_STATE_SIGNED_IN;
@@ -225,11 +221,11 @@ int32_t sceNpManagerIntGetSigninState_hook(int32_t userId, int32_t *state) {
     return 0;
 }
 
-int32_t (*sceNpPollAsync)(int32_t, int32_t *);
-int32_t (*sceNpAuthPollAsync)(int32_t, int32_t *);
-HOOK_INIT(sceNpPollAsync);
-HOOK_INIT(sceNpAuthPollAsync);
-int32_t sceNpPollAsync_hook(int32_t reqId, int32_t *presult) {
+static int32_t (*sceNpPollAsync)(int32_t, int32_t *);
+static int32_t (*sceNpAuthPollAsync)(int32_t, int32_t *);
+static HOOK_INIT(sceNpPollAsync);
+static HOOK_INIT(sceNpAuthPollAsync);
+static int32_t sceNpPollAsync_hook(int32_t reqId, int32_t *presult) {
     (void)reqId;
     if (presult)
         *presult = 0;
@@ -237,7 +233,7 @@ int32_t sceNpPollAsync_hook(int32_t reqId, int32_t *presult) {
     logcap("FAKE PollAsync -> done, result 0\n", &c);
     return 0;
 }
-int32_t sceNpAuthPollAsync_hook(int32_t reqId, int32_t *presult) {
+static int32_t sceNpAuthPollAsync_hook(int32_t reqId, int32_t *presult) {
     (void)reqId;
     if (presult)
         *presult = 0;
@@ -248,11 +244,12 @@ int32_t sceNpAuthPollAsync_hook(int32_t reqId, int32_t *presult) {
 
 #define FAKE_AUTH_CODE  "jdmo_fake_authorization_code_000000000000"
 #define AUTH_CODE_BUFSZ 0x80
-int32_t (*sceNpAuthGetAuthorizationCodeA)(int32_t, void *, void *, int32_t *);
-int32_t (*sceNpAuthGetAuthorizationCode)(int32_t, void *, void *, int32_t *);
-HOOK_INIT(sceNpAuthGetAuthorizationCodeA);
-HOOK_INIT(sceNpAuthGetAuthorizationCode);
-int32_t sceNpAuthGetAuthorizationCodeA_hook(int32_t reqId, void *param, void *pCode, int32_t *pIssuerId) {
+static int32_t (*sceNpAuthGetAuthorizationCodeA)(int32_t, void *, void *, int32_t *);
+static int32_t (*sceNpAuthGetAuthorizationCode)(int32_t, void *, void *, int32_t *);
+static HOOK_INIT(sceNpAuthGetAuthorizationCodeA);
+static HOOK_INIT(sceNpAuthGetAuthorizationCode);
+static int32_t sceNpAuthGetAuthorizationCodeA_hook(int32_t reqId, void *param, void *pCode,
+                                                   int32_t *pIssuerId) {
     (void)reqId;
     (void)param;
     if (pCode) {
@@ -265,7 +262,8 @@ int32_t sceNpAuthGetAuthorizationCodeA_hook(int32_t reqId, void *param, void *pC
     logcap("FAKE GetAuthorizationCodeA -> 0 (dummy code)\n", &c);
     return 0;
 }
-int32_t sceNpAuthGetAuthorizationCode_hook(int32_t reqId, void *param, void *pCode, int32_t *pIssuerId) {
+static int32_t sceNpAuthGetAuthorizationCode_hook(int32_t reqId, void *param, void *pCode,
+                                                  int32_t *pIssuerId) {
     (void)reqId;
     (void)param;
     if (pCode) {
@@ -283,20 +281,20 @@ int32_t sceNpAuthGetAuthorizationCode_hook(int32_t reqId, void *param, void *pCo
 #define FAKE_TITLE_TOKEN "jdmo-title-0000000000000000000000000000000000000000"
 #define VSH_TOKEN_BUFSZ  0x108
 
-int32_t (*sceNpManagerIntGetVshAccessToken)(int32_t, int32_t, void *);
-int32_t (*sceNpAsmClientGetNpTitleTokenA)(int32_t, int32_t, void *, int32_t);
-int32_t (*sceNpAsmClientCreateResourceContext)(void *, int32_t *);
-int32_t (*sceNpAsmClientCreateRequest2)(int32_t, int32_t, int32_t, int32_t);
-int32_t (*sceNpAsmClientDeleteRequest)(int32_t);
-int32_t (*sceNpAsmClientDeleteResourceContext)(int32_t);
-HOOK_INIT(sceNpManagerIntGetVshAccessToken);
-HOOK_INIT(sceNpAsmClientGetNpTitleTokenA);
-HOOK_INIT(sceNpAsmClientCreateResourceContext);
-HOOK_INIT(sceNpAsmClientCreateRequest2);
-HOOK_INIT(sceNpAsmClientDeleteRequest);
-HOOK_INIT(sceNpAsmClientDeleteResourceContext);
+static int32_t (*sceNpManagerIntGetVshAccessToken)(int32_t, int32_t, void *);
+static int32_t (*sceNpAsmClientGetNpTitleTokenA)(int32_t, int32_t, void *, int32_t);
+static int32_t (*sceNpAsmClientCreateResourceContext)(void *, int32_t *);
+static int32_t (*sceNpAsmClientCreateRequest2)(int32_t, int32_t, int32_t, int32_t);
+static int32_t (*sceNpAsmClientDeleteRequest)(int32_t);
+static int32_t (*sceNpAsmClientDeleteResourceContext)(int32_t);
+static HOOK_INIT(sceNpManagerIntGetVshAccessToken);
+static HOOK_INIT(sceNpAsmClientGetNpTitleTokenA);
+static HOOK_INIT(sceNpAsmClientCreateResourceContext);
+static HOOK_INIT(sceNpAsmClientCreateRequest2);
+static HOOK_INIT(sceNpAsmClientDeleteRequest);
+static HOOK_INIT(sceNpAsmClientDeleteResourceContext);
 
-int32_t sceNpManagerIntGetVshAccessToken_hook(int32_t a, int32_t b, void *out) {
+static int32_t sceNpManagerIntGetVshAccessToken_hook(int32_t a, int32_t b, void *out) {
     (void)a;
     (void)b;
     if (out) {
@@ -310,7 +308,7 @@ int32_t sceNpManagerIntGetVshAccessToken_hook(int32_t a, int32_t b, void *out) {
     }
     return 0;
 }
-int32_t sceNpAsmClientCreateResourceContext_hook(void *ctx, int32_t *outResId) {
+static int32_t sceNpAsmClientCreateResourceContext_hook(void *ctx, int32_t *outResId) {
     (void)ctx;
     if (outResId)
         *outResId = 1;
@@ -321,7 +319,7 @@ int32_t sceNpAsmClientCreateResourceContext_hook(void *ctx, int32_t *outResId) {
     }
     return 0;
 }
-int32_t sceNpAsmClientCreateRequest2_hook(int32_t resId, int32_t b, int32_t c, int32_t d) {
+static int32_t sceNpAsmClientCreateRequest2_hook(int32_t resId, int32_t b, int32_t c, int32_t d) {
     (void)resId;
     (void)b;
     (void)c;
@@ -333,7 +331,7 @@ int32_t sceNpAsmClientCreateRequest2_hook(int32_t resId, int32_t b, int32_t c, i
     }
     return 1;
 }
-int32_t sceNpAsmClientGetNpTitleTokenA_hook(int32_t a, int32_t b, void *out, int32_t c) {
+static int32_t sceNpAsmClientGetNpTitleTokenA_hook(int32_t a, int32_t b, void *out, int32_t c) {
     (void)a;
     (void)b;
     (void)c;
@@ -349,7 +347,7 @@ int32_t sceNpAsmClientGetNpTitleTokenA_hook(int32_t a, int32_t b, void *out, int
     return 0;
 }
 
-int32_t sceNpAsmClientDeleteRequest_hook(int32_t reqId) {
+static int32_t sceNpAsmClientDeleteRequest_hook(int32_t reqId) {
     (void)reqId;
     static int once = 0;
     if (!once) {
@@ -358,7 +356,7 @@ int32_t sceNpAsmClientDeleteRequest_hook(int32_t reqId) {
     }
     return 0;
 }
-int32_t sceNpAsmClientDeleteResourceContext_hook(int32_t resId) {
+static int32_t sceNpAsmClientDeleteResourceContext_hook(int32_t resId) {
     (void)resId;
     static int once = 0;
     if (!once) {
@@ -369,22 +367,22 @@ int32_t sceNpAsmClientDeleteResourceContext_hook(int32_t resId) {
 }
 
 /* PSN Web API calls (friends, presence, block lists) are answered with an empty 200. */
-int64_t (*sceNpWebApiCreateRequest)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-int64_t (*sceNpWebApiSendRequest2)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
-int64_t (*sceNpWebApiReadData)(int64_t, void *, uint64_t);
-HOOK_INIT(sceNpWebApiCreateRequest);
-HOOK_INIT(sceNpWebApiSendRequest2);
-HOOK_INIT(sceNpWebApiReadData);
-int64_t sceNpWebApiCreateRequest_hook(int64_t ctx, int64_t ag, int64_t path, int64_t m, int64_t cp,
-                                      int64_t pr) {
+static int64_t (*sceNpWebApiCreateRequest)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+static int64_t (*sceNpWebApiSendRequest2)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+static int64_t (*sceNpWebApiReadData)(int64_t, void *, uint64_t);
+static HOOK_INIT(sceNpWebApiCreateRequest);
+static HOOK_INIT(sceNpWebApiSendRequest2);
+static HOOK_INIT(sceNpWebApiReadData);
+static int64_t sceNpWebApiCreateRequest_hook(int64_t ctx, int64_t ag, int64_t path, int64_t m, int64_t cp,
+                                             int64_t pr) {
     logcstr("CreateRequest path=", (const char *)path);
     int64_t r = HOOK_CONTINUE(sceNpWebApiCreateRequest, gen_t, ctx, ag, path, m, cp, pr);
     loghex("  -> reqId", (uint64_t)r);
     return r;
 }
 static void try_install_auth(void);
-int64_t sceNpWebApiSendRequest2_hook(int64_t reqId, int64_t pData, int64_t dataSize, int64_t pResp, int64_t e,
-                                     int64_t f) {
+static int64_t sceNpWebApiSendRequest2_hook(int64_t reqId, int64_t pData, int64_t dataSize, int64_t pResp,
+                                            int64_t e, int64_t f) {
     (void)e;
     (void)f;
     try_install_auth();
@@ -396,7 +394,7 @@ int64_t sceNpWebApiSendRequest2_hook(int64_t reqId, int64_t pData, int64_t dataS
     }
     return 0;
 }
-int64_t sceNpWebApiReadData_hook(int64_t reqId, void *buf, uint64_t size) {
+static int64_t sceNpWebApiReadData_hook(int64_t reqId, void *buf, uint64_t size) {
     (void)buf;
     (void)size;
     loghex("FAKE ReadData reqId", (uint64_t)reqId);
@@ -637,32 +635,32 @@ static void mark_sess(int32_t r) {
     g_sess_off[i] = 0;
 }
 
-int32_t (*sceHttpCreateRequestWithURL2)(int32_t, const char *, const char *, uint64_t);
-int32_t (*sceHttpSendRequest)(int32_t, const void *, uint64_t);
-int32_t (*sceHttpGetStatusCode)(int32_t, int32_t *);
-int32_t (*sceHttpReadData)(int32_t, void *, uint64_t);
-int32_t (*sceHttpGetResponseContentLength)(int32_t, int32_t *, uint64_t *);
-int32_t (*sceHttpAddRequestHeader)(int32_t, const char *, const char *, uint32_t);
-HOOK_INIT(sceHttpCreateRequestWithURL2);
-HOOK_INIT(sceHttpSendRequest);
-HOOK_INIT(sceHttpGetStatusCode);
-HOOK_INIT(sceHttpReadData);
-HOOK_INIT(sceHttpGetResponseContentLength);
-HOOK_INIT(sceHttpAddRequestHeader);
+static int32_t (*sceHttpCreateRequestWithURL2)(int32_t, const char *, const char *, uint64_t);
+static int32_t (*sceHttpSendRequest)(int32_t, const void *, uint64_t);
+static int32_t (*sceHttpGetStatusCode)(int32_t, int32_t *);
+static int32_t (*sceHttpReadData)(int32_t, void *, uint64_t);
+static int32_t (*sceHttpGetResponseContentLength)(int32_t, int32_t *, uint64_t *);
+static int32_t (*sceHttpAddRequestHeader)(int32_t, const char *, const char *, uint32_t);
+static HOOK_INIT(sceHttpCreateRequestWithURL2);
+static HOOK_INIT(sceHttpSendRequest);
+static HOOK_INIT(sceHttpGetStatusCode);
+static HOOK_INIT(sceHttpReadData);
+static HOOK_INIT(sceHttpGetResponseContentLength);
+static HOOK_INIT(sceHttpAddRequestHeader);
 
 /* ---- HTTPS client for npfix requests to the JDMO Hub --------------------- */
 
-int (*sceHttpInit)(int, int, uint64_t);
-int (*sceHttpCreateTemplate)(int, const char *, int, int);
-int (*sceHttpDeleteTemplate)(int);
-int (*sceHttpCreateConnectionWithURL)(int, const char *, int);
-int (*sceHttpDeleteConnection)(int);
-int (*sceHttpDeleteRequest)(int);
-int (*sceHttpSetNonblock)(int, int);
-int (*sceHttpsSetSslCallback)(int, void *, void *);
-int32_t (*sceHttpSetRequestContentLength)(int32_t, uint64_t);
-int (*sceRandomGetRandomNumber)(void *, uint64_t);
-int (*sceSysmoduleLoadModule)(uint16_t);
+static int (*sceHttpInit)(int, int, uint64_t);
+static int (*sceHttpCreateTemplate)(int, const char *, int, int);
+static int (*sceHttpDeleteTemplate)(int);
+static int (*sceHttpCreateConnectionWithURL)(int, const char *, int);
+static int (*sceHttpDeleteConnection)(int);
+static int (*sceHttpDeleteRequest)(int);
+static int (*sceHttpSetNonblock)(int, int);
+static int (*sceHttpsSetSslCallback)(int, void *, void *);
+static int32_t (*sceHttpSetRequestContentLength)(int32_t, uint64_t);
+static int (*sceRandomGetRandomNumber)(void *, uint64_t);
+static int (*sceSysmoduleLoadModule)(uint16_t);
 
 /* Continue the TLS handshake only if the system CA store verified the server's chain. */
 static unsigned int g_last_verify_err = 0;
@@ -675,12 +673,12 @@ static int jdmo_ssl_cb(int libsslCtxId, unsigned int verifyError, void *const ss
     g_last_verify_err = verifyError;
     return verifyError == 0 ? 1 : 0;
 }
-HOOK_INIT(sceHttpInit);
+static HOOK_INIT(sceHttpInit);
 /* Every HTTP context the game creates; npfix borrows one that has SSL set up. */
 static int g_game_http_ctx = -1;
 #define JDMO_MAX_CTX 8
 static int g_ctx_id[JDMO_MAX_CTX], g_ctx_ssl[JDMO_MAX_CTX], g_ctx_n = 0;
-int sceHttpInit_hook(int a, int b, uint64_t c) {
+static int sceHttpInit_hook(int a, int b, uint64_t c) {
     int r = (int)HOOK_CONTINUE(sceHttpInit, gen_t, (int64_t)a, (int64_t)b, (int64_t)c, 0, 0, 0);
     loghex("sceHttpInit: libsslCtxId", (uint64_t)(uint32_t)b);
     loghex("sceHttpInit:  -> http ctx", (uint64_t)(uint32_t)r);
@@ -696,9 +694,9 @@ int sceHttpInit_hook(int a, int b, uint64_t c) {
     return r;
 }
 
-int (*sceHttpGetLastErrno)(int, int *);
-int (*sceHttpsGetSslError)(int, int *, unsigned int *);
-int (*sceHttpsEnableOption)(int, unsigned int);
+static int (*sceHttpGetLastErrno)(int, int *);
+static int (*sceHttpsGetSslError)(int, int *, unsigned int *);
+static int (*sceHttpsEnableOption)(int, unsigned int);
 
 static int jdmo_make_tmpl(int ctx) {
     int t = sceHttpCreateTemplate(ctx, "jdmo_npfix/1.0", 2 /* HTTP/1.1 */, 1);
@@ -1321,7 +1319,8 @@ static void load_jdmo_credentials(void) {
 
 /* ---- Game HTTP hooks ----------------------------------------------------- */
 
-int32_t sceHttpAddRequestHeader_hook(int32_t reqId, const char *name, const char *value, uint32_t mode) {
+static int32_t sceHttpAddRequestHeader_hook(int32_t reqId, const char *name, const char *value,
+                                            uint32_t mode) {
     const char *nv = value;
     if (sess_idx(reqId) >= 0 && name) {
         if (heq(name, "Authorization")) {
@@ -1350,8 +1349,8 @@ int32_t sceHttpAddRequestHeader_hook(int32_t reqId, const char *name, const char
     return (int32_t)HOOK_CONTINUE(sceHttpAddRequestHeader, gen_t, (int64_t)reqId, (int64_t)name, (int64_t)nv,
                                   (int64_t)mode, 0, 0);
 }
-int32_t sceHttpCreateRequestWithURL2_hook(int32_t connId, const char *method, const char *url,
-                                          uint64_t clen) {
+static int32_t sceHttpCreateRequestWithURL2_hook(int32_t connId, const char *method, const char *url,
+                                                 uint64_t clen) {
     int is_sess = (url && contains_ci(url, "public-ubiservices") && contains_ci(url, "/profiles/sessions") &&
                    method && (method[0] == 'P' || method[0] == 'p'));
     int32_t r = (int32_t)HOOK_CONTINUE(sceHttpCreateRequestWithURL2, gen_t, (int64_t)connId, (int64_t)method,
@@ -1370,7 +1369,7 @@ int32_t sceHttpCreateRequestWithURL2_hook(int32_t connId, const char *method, co
     }
     return r;
 }
-int32_t sceHttpSendRequest_hook(int32_t reqId, const void *postData, uint64_t size) {
+static int32_t sceHttpSendRequest_hook(int32_t reqId, const void *postData, uint64_t size) {
     int si = sess_idx(reqId);
     if (si >= 0 && !g_sess_rqlog[si]) {
         g_sess_rqlog[si] = 1;
@@ -1399,7 +1398,7 @@ int32_t sceHttpSendRequest_hook(int32_t reqId, const void *postData, uint64_t si
         loghex("HTTP ubi SendRequest done ret", (uint64_t)(uint32_t)r);
     return r;
 }
-int32_t sceHttpGetStatusCode_hook(int32_t reqId, int32_t *statusCode) {
+static int32_t sceHttpGetStatusCode_hook(int32_t reqId, int32_t *statusCode) {
     int si = sess_idx(reqId);
     int32_t r =
         (int32_t)HOOK_CONTINUE(sceHttpGetStatusCode, gen_t, (int64_t)reqId, (int64_t)statusCode, 0, 0, 0, 0);
@@ -1428,7 +1427,7 @@ int32_t sceHttpGetStatusCode_hook(int32_t reqId, int32_t *statusCode) {
     }
     return r;
 }
-int32_t sceHttpGetResponseContentLength_hook(int32_t reqId, int32_t *result, uint64_t *contentLength) {
+static int32_t sceHttpGetResponseContentLength_hook(int32_t reqId, int32_t *result, uint64_t *contentLength) {
     int ui = ubi_idx(reqId);
     if (ui >= 0 && g_ubi_forge[ui]) {
         const char *b = ubi_body(g_ubi_cls[ui]);
@@ -1441,7 +1440,7 @@ int32_t sceHttpGetResponseContentLength_hook(int32_t reqId, int32_t *result, uin
     return (int32_t)HOOK_CONTINUE(sceHttpGetResponseContentLength, gen_t, (int64_t)reqId, (int64_t)result,
                                   (int64_t)contentLength, 0, 0, 0);
 }
-int32_t sceHttpReadData_hook(int32_t reqId, void *data, uint64_t size) {
+static int32_t sceHttpReadData_hook(int32_t reqId, void *data, uint64_t size) {
     int si = sess_idx(reqId);
     if (si >= 0) {
         int32_t n = (int32_t)HOOK_CONTINUE(sceHttpReadData, gen_t, (int64_t)reqId, (int64_t)data,
@@ -1533,10 +1532,8 @@ static void try_install_auth(void) {
     INSTALL(sceNpAuthPollAsync);
 }
 
-int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
-    (void)argc;
-    (void)argv;
-    logs("=== jdmo_npfix v1.55 ===\n");
+void npfix_start(void) {
+    logs("=== JDMO-JB " JDMO_JB_VERSION ": online sign-in ===\n");
     load_online_id();
     int hmgr = 0, hweb = 0, hhttp = 0;
     sys_dynlib_load_prx("libSceNpManager.sprx", &hmgr);
@@ -1614,12 +1611,9 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
     INSTALL(sceHttpGetResponseContentLength);
     INSTALL(sceHttpAddRequestHeader);
     INSTALL(sceHttpInit);
-    logs("=== plugin_load done ===\n");
-    return 0;
+    logs("=== sign-in hooks installed ===\n");
 }
-int32_t attr_public plugin_unload(int32_t argc, const char *argv[]) {
-    (void)argc;
-    (void)argv;
+void npfix_stop(void) {
     REMOVE(sceNpPollAsync);
     REMOVE(sceNpAuthPollAsync);
     REMOVE(sceNpAuthGetAuthorizationCodeA);
@@ -1646,15 +1640,4 @@ int32_t attr_public plugin_unload(int32_t argc, const char *argv[]) {
     REMOVE(sceHttpGetResponseContentLength);
     REMOVE(sceHttpAddRequestHeader);
     REMOVE(sceHttpInit);
-    return 0;
-}
-s32 attr_public module_start(s64 argc, const void *args) {
-    (void)argc;
-    (void)args;
-    return 0;
-}
-s32 attr_public module_stop(s64 argc, const void *args) {
-    (void)argc;
-    (void)args;
-    return 0;
 }

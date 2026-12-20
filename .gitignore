@@ -5,8 +5,7 @@ build/
 *.elf
 *.oelf
 # built plugins (ship these via GitHub Releases, not the tree)
-/jdpair/jdpair.prx
-/jdmo_npfix/jdmo_npfix.prx
+/jdmo_jb.prx
 # generated TLS material (never commit private keys)
 /jdpair/source/certs.h
 /certs/ca_cert.pem

@@ -1,8 +1,8 @@
 # Building from source
 
 Prebuilt plugins are on the [releases page](https://github.com/ytelogooo/JDMO-JB/releases), so you
-only need this if you want to change the code. The build.bat scripts are for Windows. GitHub Actions
-builds the same files on Linux using .github/workflows/build.yml.
+only need this if you want to change the code. build.bat is for Windows. GitHub Actions builds the
+same plugin on Linux using .github/workflows/build.yml.
 
 ## Tools
 
@@ -29,17 +29,21 @@ cd %GOLDHEN_SDK%
 build_static.bat
 ```
 
-## Plugins
+## Plugin
+
+From the repository folder:
 
 ```bat
-cd jdmo_npfix
-build.bat
-
-cd ..\jdpair
 build.bat
 ```
 
-Each script writes its .prx next to build.bat. Use that file, not anything inside the build folder.
+It writes jdmo_jb.prx next to build.bat. Use that file, not anything inside the build folder.
+
+plugin/ holds the entry point that GoldHEN loads and starts both parts, jdmo_npfix/ the online
+sign-in and jdpair/ the phone pairing. Keep everything in the two parts static apart from their
+start and stop functions: they share one binary, and a global name such as sceRandomGetRandomNumber
+would replace the system function of the same name for the whole plugin. The GitHub build fails if
+that happens.
 
 ## Troubleshooting
 

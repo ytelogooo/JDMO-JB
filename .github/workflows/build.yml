@@ -1,9 +1,9 @@
 name: build
 
-# Builds jdmo_npfix.prx and jdpair.prx on GitHub's runners.
-# - On every push / PR: builds and uploads them as workflow artifacts.
-# - On a published release (or a v* tag push): also attaches them to that release.
-# Mirrors the local build.bat steps on Linux (OpenOrbis Linux binaries + GoldHEN SDK from source).
+# Builds jdmo_jb.prx on GitHub's runners.
+# - On every push / PR: builds it and uploads it as a workflow artifact.
+# - On a published release (or a v* tag push): also attaches it to that release.
+# Mirrors build.bat on Linux (OpenOrbis Linux binaries + GoldHEN SDK from source).
 
 on:
   push:
@@ -21,6 +21,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # lets the release step attach jdmo_jb.prx
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -65,59 +67,42 @@ jobs:
           ls -l "$HOME/ghsdk/libGoldHEN_Hook.a" "$HOME/ghsdk/build/crtprx.o"
           echo "GOLDHEN_SDK=$HOME/ghsdk" >> "$GITHUB_ENV"
 
-      - name: Build jdmo_npfix.prx
+      - name: Build jdmo_jb.prx
         run: |
           set -e
           OO="$OO_PS4_TOOLCHAIN"; GH="$GOLDHEN_SDK"
-          cd jdmo_npfix
-          rm -rf build && mkdir build
-          CDEFS="-DuECC_SUPPORTS_SHA256=1"
-          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -D__FINAL__=1 -D__USE_PRINTF__ \
-            -isysroot "$OO" -isystem "$OO/include" -I"$GH/include" -I. -c -o build/main.o source/main.c
-          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables $CDEFS \
-            -isysroot "$OO" -isystem "$OO/include" -I. -c -o build/webauthn.o webauthn.c
-          clang --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables $CDEFS \
-            -isysroot "$OO" -isystem "$OO/include" -I. -c -o build/uECC.o uecc/uECC.c
-          ld.lld -m elf_x86_64 -pie --script "$OO/link.x" -e _init --eh-frame-hdr \
-            -L"$OO/lib" -L"$GH" "$GH/build/crtprx.o" build/main.o build/webauthn.o build/uECC.o \
-            -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -o build/jdmo_npfix.elf
-          create-fself -in=build/jdmo_npfix.elf -out=build/jdmo_npfix.oelf --lib=jdmo_npfix.prx --paid 0x3800000000000011
-          ls -l jdmo_npfix.prx
-
-      - name: Build jdpair.prx
-        run: |
-          set -e
-          OO="$OO_PS4_TOOLCHAIN"; GH="$GOLDHEN_SDK"
-          cd jdpair
           rm -rf build && mkdir build
           BASE="--target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -isysroot $OO -isystem $OO/include -c"
-          for f in source/*.c; do
+          CF_GH="$BASE -I$GH/include -Iplugin"
+          clang $CF_GH -o build/plugin.o plugin/plugin.c
+          clang $CF_GH -D__FINAL__=1 -D__USE_PRINTF__ -Ijdmo_npfix -o build/npfix_main.o jdmo_npfix/source/main.c
+          clang $BASE -DuECC_SUPPORTS_SHA256=1 -Ijdmo_npfix -o build/webauthn.o jdmo_npfix/webauthn.c
+          clang $BASE -DuECC_SUPPORTS_SHA256=1 -Ijdmo_npfix -o build/uECC.o jdmo_npfix/uecc/uECC.c
+          clang $CF_GH -Ijdpair/mbedtls_include -Ijdpair/source -o build/jdpair_main.o jdpair/source/main.c
+          for f in jdpair/source/*.c; do
             n=$(basename "$f" .c)
-            if [ "$n" = "main" ]; then
-              clang $BASE -I"$GH/include" -I. -Imbedtls_include -Isource -o "build/$n.o" "$f"
-            else
-              clang $BASE -Imbedtls_include -Imbedtls_library -o "build/$n.o" "$f"
-            fi
+            [ "$n" = "main" ] && continue
+            clang $BASE -Ijdpair/mbedtls_include -Ijdpair/mbedtls_library -o "build/mbedtls_$n.o" "$f"
           done
           ld.lld -m elf_x86_64 -pie --script "$OO/link.x" -e _init --eh-frame-hdr \
             -L"$OO/lib" -L"$GH" "$GH/build/crtprx.o" build/*.o \
-            -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -lSceRandom -o build/jdpair.elf
-          create-fself -in=build/jdpair.elf -out=build/jdpair.oelf --lib=jdpair.prx --paid 0x3800000000000011
-          ls -l jdpair.prx
+            -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -lSceRandom -o build/jdmo_jb.elf
+          # A global "sce..." definition in our code would shadow the system function of the same name.
+          if llvm-nm --defined-only -g build/jdmo_jb.elf | awk '{print $NF}' | grep '^sce'; then
+            echo "plugin code defines a global sce* symbol"; exit 1
+          fi
+          create-fself -in=build/jdmo_jb.elf -out=build/jdmo_jb.oelf --lib=jdmo_jb.prx --paid 0x3800000000000011
+          ls -l jdmo_jb.prx
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: jdmo-jb-plugins
           if-no-files-found: warn
-          path: |
-            jdmo_npfix/jdmo_npfix.prx
-            jdpair/jdpair.prx
+          path: jdmo_jb.prx
 
       - name: Attach to release (tag builds only)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            jdmo_npfix/jdmo_npfix.prx
-            jdpair/jdpair.prx
+          files: jdmo_jb.prx

@@ -1,10 +1,14 @@
 # jdpair
 
-A GoldHEN plugin that lets the official Just Dance Controller app pair with Just Dance 2021 on JDMO.
+The phone pairing part of JDMO-JB. It lets the official Just Dance Controller app pair with Just
+Dance 2021 on JDMO.
 
 The phone app looks up prod.just-dance.com and asks it for the console's pairing details. jdpair
-answers that on the local network. A DNS server on port 53 resolves prod.just-dance.com to the
-console, forwards everything else, and only answers devices on the LAN. An HTTPS server on port 443
+answers that on the local network. A DNS server on port 53 answers IPv4 lookups for
+prod.just-dance.com with the console's address and every other lookup type for that name with an
+empty answer, so a phone can't reach the real server another way. Other names are forwarded to
+1.1.1.1 over a connected socket and the reply must match the query's ID. Several workers share the
+port, so one slow lookup doesn't hold up the rest, and only devices on the LAN are answered. An HTTPS server on port 443
 relays the pairing request to JDMO over TLS, verified against the bundled Mozilla root certificates,
 and points the reply's pairingUrl at the console. After that the phone talks directly to the game's
 own scoring socket. A small web page on port 80 offers the certificate download and the in-game name
@@ -24,7 +28,9 @@ only accepts requests addressed to the console's IP, which blocks DNS rebinding,
 needs a form token that changes every boot, which blocks cross-site requests. Idle connections time
 out after ten seconds.
 
-To build, set up the tools as described in [BUILDING.md](../BUILDING.md) and run build.bat in this
-folder. mbedTLS and the GoldHEN SDK each have a header named common.h, which collide on Windows, so
-the mbedTLS sources are compiled without the GoldHEN include path. To refresh the root certificates,
-run tools/gen_ca_bundle.py.
+Pairing is skipped when /data/jdmo_nopair exists.
+
+It is built into jdmo_jb.prx together with the sign-in part; see [BUILDING.md](../BUILDING.md).
+mbedTLS and the GoldHEN SDK each have a header named common.h, which collide on Windows, so the
+mbedTLS sources are compiled without the GoldHEN include path. To refresh the root certificates, run
+tools/gen_ca_bundle.py.

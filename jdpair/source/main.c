@@ -1,6 +1,6 @@
 /*
- * jdpair - GoldHEN plugin that lets the official Just Dance Controller app pair with
- * Just Dance 2021 running on JDMO.
+ * Phone pairing part of JDMO-JB (see plugin/plugin.c): lets the official Just Dance
+ * Controller app pair with Just Dance 2021 running on JDMO.
  *
  * The phone app looks up prod.just-dance.com and asks it for the console's pairing info.
  * jdpair answers that on the local network:
@@ -29,6 +29,7 @@
 
 #include "plugin_common.h"
 #include "GoldHEN.h"
+#include "jdmo_jb.h"
 #include <orbis/Random.h>
 #include <orbis/Sysmodule.h>
 
@@ -44,22 +45,18 @@
 #include "mbedtls/sha256.h"
 #include "mbedtls/error.h"
 
-attr_public const char *g_pluginName = "jdpair";
-attr_public const char *g_pluginDesc = "Just Dance Controller pairing for JDMO";
-attr_public const char *g_pluginAuth = "JDMO-JB";
-attr_public uint32_t g_pluginVersion = 0x00000215;
-
 #include "ca_bundle.h"
 #include "logo_png.h"
-#define REDIRECT_HOST "prod.just-dance.com"
-#define ALT_HOST      "public-ubiservices.ubi.com"
-#define JMCS_UPSTREAM "jmcs-main.c0llydoll.com"
-#define JMCS_PORT     443
-#define DNS_UPSTREAM  "1.1.1.1"
-#define DNS_PORT      53
-#define HTTPS_PORT    443
-#define HTTP_PORT     80
-#define LOGPATH       "/data/jdpair.log"
+#define REDIRECT_HOST    "prod.just-dance.com"
+#define ALT_HOST         "public-ubiservices.ubi.com"
+#define JMCS_UPSTREAM    "jmcs-main.c0llydoll.com"
+#define JMCS_PORT        443
+#define DNS_UPSTREAM     "1.1.1.1"
+#define DNS_PORT         53
+#define HTTPS_PORT       443
+#define HTTP_PORT        80
+#define LOGPATH          "/data/jdpair.log"
+#define PAIRING_OFF_PATH "/data/jdmo_nopair"
 
 #define CA_CERT_PATH    "/data/jdpair_ca.pem"
 #define CA_KEY_PATH     "/data/jdpair_ca_key.pem"
@@ -108,13 +105,16 @@ static void logf(const char *fmt, ...) {
     logbuf(b, n);
 }
 
-/* Entropy for mbedTLS comes from the console CSPRNG. */
+/* Entropy for mbedTLS comes from the console CSPRNG. The SDK header declares
+ * sceRandomGetRandomNumber as void, but the call returns a negative error code on failure. */
 static int ps4_rng(void *ctx, unsigned char *buf, size_t len) {
     (void)ctx;
+    int (*get_random)(void *, size_t) = (int (*)(void *, size_t))sceRandomGetRandomNumber;
     size_t off = 0;
     while (off < len) {
         size_t c = (len - off) > 64 ? 64 : (len - off);
-        sceRandomGetRandomNumber(buf + off, c);
+        if (get_random(buf + off, c) < 0)
+            return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
         off += c;
     }
     return 0;
@@ -458,95 +458,67 @@ static int ensure_certs(void) {
     return 0;
 }
 
-/* ---- DNS ----------------------------------------------------------------- */
+/* ---- DNS ------------------------------------------------------------------ */
 
-/* A-record lookup against the upstream resolver. */
-static int resolve_host(const char *host, char *ipout, int ipcap) {
-    unsigned char q[512];
-    int n = 0;
-    q[n++] = 0x12;
-    q[n++] = 0x34;
-    q[n++] = 0x01;
-    q[n++] = 0x00;
-    q[n++] = 0;
-    q[n++] = 1;
-    q[n++] = 0;
-    q[n++] = 0;
-    q[n++] = 0;
-    q[n++] = 0;
-    q[n++] = 0;
-    q[n++] = 0;
-    const char *p = host;
-    while (*p) {
-        const char *dot = strchr(p, '.');
-        int l = dot ? (int)(dot - p) : (int)strlen(p);
-        if (l <= 0 || l > 63)
-            return -1;
-        q[n++] = l;
-        memcpy(q + n, p, l);
-        n += l;
-        if (!dot)
-            break;
-        p = dot + 1;
-    }
-    q[n++] = 0;
-    q[n++] = 0;
-    q[n++] = 1;
-    q[n++] = 0;
-    q[n++] = 1;
+#define DNS_WORKERS  4
+#define DNS_TYPE_A   1
+#define DNS_CLASS_IN 1
+
+/* Only devices on the local network are answered, so the console never acts as an open resolver. */
+static int is_lan_addr(const struct sockaddr_in *a) {
+    const unsigned char *o = (const unsigned char *)&a->sin_addr.s_addr;
+    unsigned int ip =
+        ((unsigned)o[0] << 24) | ((unsigned)o[1] << 16) | ((unsigned)o[2] << 8) | (unsigned)o[3];
+    return ((ip >> 24) == 10) || ((ip >> 20) == 0xAC1) || ((ip >> 16) == 0xC0A8) || ((ip >> 24) == 127) ||
+           ((ip >> 16) == 0xA9FE) || ((ip >> 22) == 0x191);
+}
+
+/* Sends one query to the upstream resolver and returns the length of its reply, or -1.
+ * The socket is connected, so only packets from the resolver are accepted, and the reply
+ * must carry the query's ID. */
+static int dns_exchange(const unsigned char *q, int qlen, unsigned char *r, int rcap) {
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0)
         return -1;
-    struct timeval tv = {5, 0};
+    struct timeval tv = {3, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct sockaddr_in up;
     memset(&up, 0, sizeof(up));
     up.sin_family = AF_INET;
-    up.sin_port = htons(53);
+    up.sin_port = htons(DNS_PORT);
     up.sin_addr.s_addr = inet_addr(DNS_UPSTREAM);
-    if (sendto(s, q, n, 0, (struct sockaddr *)&up, sizeof(up)) < 0) {
-        close(s);
-        return -1;
-    }
-    unsigned char r[1024];
-    int rn = recv(s, r, sizeof(r), 0);
+    int rn = -1;
+    if (connect(s, (struct sockaddr *)&up, sizeof(up)) == 0 && send(s, q, qlen, 0) == qlen)
+        rn = recv(s, r, rcap, 0);
     close(s);
-    if (rn < 12)
+    if (rn < 12 || r[0] != q[0] || r[1] != q[1])
         return -1;
-    int anc = (r[6] << 8) | r[7];
-    if (anc < 1)
-        return -1;
-    int i = 12;
-    while (i < rn && r[i])
-        i += 1 + r[i];
-    i += 1 + 4;
-    for (int a = 0; a < anc && i + 12 <= rn; a++) {
-        if ((r[i] & 0xc0) == 0xc0)
-            i += 2;
-        else {
-            while (i < rn && r[i])
-                i += 1 + r[i];
-            i += 1;
-        }
-        int type = (r[i] << 8) | r[i + 1];
-        int rdl = (r[i + 8] << 8) | r[i + 9];
-        int rd = i + 10;
-        if (type == 1 && rdl == 4 && rd + 4 <= rn) {
-            snprintf(ipout, ipcap, "%u.%u.%u.%u", r[rd], r[rd + 1], r[rd + 2], r[rd + 3]);
-            return 0;
-        }
-        i = rd + rdl;
+    return rn;
+}
+
+/* Skips an encoded name starting at msg[i]; returns the index after it, or -1. */
+static int dns_skip_name(const unsigned char *msg, int len, int i) {
+    while (i < len) {
+        int l = msg[i];
+        if (l == 0)
+            return i + 1;
+        if ((l & 0xc0) == 0xc0)
+            return i + 2 <= len ? i + 2 : -1;
+        if (l > 63)
+            return -1;
+        i += 1 + l;
     }
     return -1;
 }
 
+/* Reads the question name, lower-cased, into out. Returns the index of its terminating zero, or -1. */
 static int dns_qname(const unsigned char *msg, int len, char *out, int outsz) {
     int i = 12, o = 0;
     if (len < 12)
         return -1;
     while (i < len && msg[i]) {
         int l = msg[i++];
-        if (l < 0 || i + l > len || o + l + 1 >= outsz)
+        if (l > 63 || i + l > len || o + l + 1 >= outsz)
             return -1;
         if (o)
             out[o++] = '.';
@@ -558,91 +530,122 @@ static int dns_qname(const unsigned char *msg, int len, char *out, int outsz) {
     out[o] = 0;
     return i < len ? i : -1;
 }
-static int dns_is_A(const unsigned char *msg, int len, int t) {
-    if (t < 0 || t + 5 > len)
-        return 0;
-    return ((msg[t + 1] << 8) | msg[t + 2]) == 1;
+
+/* IPv4 address lookup through the upstream resolver, used to reach JDMO. */
+static int resolve_host(const char *host, char *ipout, int ipcap) {
+    unsigned char q[512];
+    if (ps4_rng(NULL, q, 2) != 0)
+        return -1;
+    int n = 2;
+    static const unsigned char hdr[10] = {0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0};
+    memcpy(q + n, hdr, sizeof(hdr));
+    n += sizeof(hdr);
+    for (const char *p = host; *p;) {
+        const char *dot = strchr(p, '.');
+        int l = dot ? (int)(dot - p) : (int)strlen(p);
+        if (l <= 0 || l > 63 || n + l + 6 > (int)sizeof(q))
+            return -1;
+        q[n++] = (unsigned char)l;
+        memcpy(q + n, p, l);
+        n += l;
+        if (!dot)
+            break;
+        p = dot + 1;
+    }
+    q[n++] = 0;
+    q[n++] = 0;
+    q[n++] = DNS_TYPE_A;
+    q[n++] = 0;
+    q[n++] = DNS_CLASS_IN;
+
+    unsigned char r[1024];
+    int rn = dns_exchange(q, n, r, sizeof(r));
+    if (rn < 0)
+        return -1;
+    int answers = (r[6] << 8) | r[7];
+    int i = dns_skip_name(r, rn, 12);
+    if (i < 0)
+        return -1;
+    i += 4;
+    for (int k = 0; k < answers; k++) {
+        i = dns_skip_name(r, rn, i);
+        if (i < 0 || i + 10 > rn)
+            return -1;
+        int type = (r[i] << 8) | r[i + 1];
+        int rdlen = (r[i + 8] << 8) | r[i + 9];
+        int rd = i + 10;
+        if (rd + rdlen > rn)
+            return -1;
+        if (type == DNS_TYPE_A && rdlen == 4) {
+            snprintf(ipout, ipcap, "%u.%u.%u.%u", r[rd], r[rd + 1], r[rd + 2], r[rd + 3]);
+            return 0;
+        }
+        i = rd + rdlen;
+    }
+    return -1;
 }
 
-/* Only devices on the local network are answered, so the console never acts as an open resolver. */
-static int is_lan_addr(const struct sockaddr_in *a) {
-    const unsigned char *o = (const unsigned char *)&a->sin_addr.s_addr;
-    unsigned int ip =
-        ((unsigned)o[0] << 24) | ((unsigned)o[1] << 16) | ((unsigned)o[2] << 8) | (unsigned)o[3];
-    return ((ip >> 24) == 10) || ((ip >> 20) == 0xAC1) || ((ip >> 16) == 0xC0A8) || ((ip >> 24) == 127) ||
-           ((ip >> 16) == 0xA9FE) || ((ip >> 22) == 0x191);
-}
-static int dns_build_A(const unsigned char *q, int t, const char *ip, unsigned char *out) {
+/* Answers a lookup for the pairing host. An IPv4 lookup gets the console's address; every other
+ * type (IPv6, HTTPS records, ...) gets an empty answer, so the phone has no way around the console.
+ * qend is the index just past the question. */
+static int dns_answer_local(const unsigned char *q, int qend, int qtype, unsigned char *out) {
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    int with_addr = qtype == DNS_TYPE_A && sscanf(g_self_ip, "%u.%u.%u.%u", &a, &b, &c, &d) == 4;
     int n = 0;
-    memcpy(out, q, 2);
-    n = 2;
-    out[n++] = 0x81;
-    out[n++] = 0x80;
+    out[n++] = q[0];
+    out[n++] = q[1];
+    out[n++] = 0x81; /* response, recursion desired */
+    out[n++] = 0x80; /* recursion available, no error */
     out[n++] = 0;
     out[n++] = 1;
     out[n++] = 0;
-    out[n++] = 1;
-    out[n++] = 0;
-    out[n++] = 0;
-    out[n++] = 0;
-    out[n++] = 0;
-    int qend = t + 1 + 4;
+    out[n++] = with_addr ? 1 : 0;
+    memset(out + n, 0, 4);
+    n += 4;
     memcpy(out + n, q + 12, qend - 12);
-    n += (qend - 12);
-    out[n++] = 0xc0;
-    out[n++] = 0x0c;
-    out[n++] = 0;
-    out[n++] = 1;
-    out[n++] = 0;
-    out[n++] = 1;
-    out[n++] = 0;
-    out[n++] = 0;
-    out[n++] = 0;
-    out[n++] = 0x3c;
-    out[n++] = 0;
-    out[n++] = 4;
-    unsigned int a, b, c, d;
-    sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d);
-    out[n++] = a;
-    out[n++] = b;
-    out[n++] = c;
-    out[n++] = d;
+    n += qend - 12;
+    if (with_addr) {
+        static const unsigned char rr[12] = {0xc0, 0x0c, 0, DNS_TYPE_A, 0, DNS_CLASS_IN, 0, 0, 0, 60, 0, 4};
+        memcpy(out + n, rr, sizeof(rr));
+        n += sizeof(rr);
+        out[n++] = (unsigned char)a;
+        out[n++] = (unsigned char)b;
+        out[n++] = (unsigned char)c;
+        out[n++] = (unsigned char)d;
+    }
     return n;
 }
+
+/* Several of these run on the same socket, so one slow upstream reply never holds up the others. */
 static void *dns_thread(void *arg) {
     int s = (int)(intptr_t)arg;
-    logf("dns: up on :53 (redirect %s -> %s)", REDIRECT_HOST, g_self_ip);
-    unsigned char q[2048], r[2048];
+    unsigned char q[1500], r[2048];
     for (;;) {
         struct sockaddr_in cli;
         socklen_t cl = sizeof(cli);
         int n = recvfrom(s, q, sizeof(q), 0, (struct sockaddr *)&cli, &cl);
-        if (n <= 12 || !is_lan_addr(&cli))
+        if (n <= 12 || !is_lan_addr(&cli) || (q[2] & 0x80))
             continue;
         char name[256];
         int t = dns_qname(q, n, name, sizeof(name));
-        if (t > 0 && strcmp(name, REDIRECT_HOST) == 0 && dns_is_A(q, n, t)) {
-            int rn = dns_build_A(q, t, g_self_ip, r);
-            sendto(s, r, rn, 0, (struct sockaddr *)&cli, cl);
-            logf("dns: %s -> %s", name, g_self_ip);
-        } else {
-            int u = socket(AF_INET, SOCK_DGRAM, 0);
-            if (u < 0)
+        if (t < 0)
+            continue;
+        if (strcmp(name, REDIRECT_HOST) == 0) {
+            int standard = (q[2] & 0x78) == 0 && q[4] == 0 && q[5] == 1;
+            if (!standard || t + 5 > n)
                 continue;
-            struct timeval tv = {4, 0};
-            setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            struct sockaddr_in up;
-            memset(&up, 0, sizeof(up));
-            up.sin_family = AF_INET;
-            up.sin_port = htons(53);
-            up.sin_addr.s_addr = inet_addr(DNS_UPSTREAM);
-            sendto(u, q, n, 0, (struct sockaddr *)&up, sizeof(up));
-            int rn = recv(u, r, sizeof(r), 0);
+            int qtype = (q[t + 1] << 8) | q[t + 2];
+            int rn = dns_answer_local(q, t + 5, qtype, r);
+            sendto(s, r, rn, 0, (struct sockaddr *)&cli, cl);
+            if (qtype == DNS_TYPE_A)
+                logf("dns: %s -> %s", name, g_self_ip);
+        } else {
+            int rn = dns_exchange(q, n, r, sizeof(r));
             if (rn > 0)
                 sendto(s, r, rn, 0, (struct sockaddr *)&cli, cl);
-            close(u);
         }
     }
+    return NULL;
 }
 
 /* ---- HTTP setup page (:80) ----------------------------------------------- */
@@ -1512,7 +1515,7 @@ static void detect_self_ip(void) {
 /* Binds the privileged ports with temporary root, then drops privileges before serving. */
 static void *boot_thread(void *arg) {
     (void)arg;
-    logln("=== jdpair plugin starting (v2.15) ===");
+    logln("=== JDMO-JB " JDMO_JB_VERSION ": phone pairing ===");
     sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM);
     detect_self_ip();
     logf("console IP = %s", g_self_ip);
@@ -1599,40 +1602,29 @@ static void *boot_thread(void *arg) {
     pthread_attr_t det;
     pthread_attr_init(&det);
     pthread_attr_setdetachstate(&det, PTHREAD_CREATE_DETACHED);
-    pthread_t t1, t2, t3;
-    pthread_create(&t1, &det, dns_thread, (void *)(intptr_t)ds);
-    pthread_create(&t2, &det, https_thread, (void *)(intptr_t)ls);
+    pthread_t t;
+    for (int i = 0; i < DNS_WORKERS; i++)
+        pthread_create(&t, &det, dns_thread, (void *)(intptr_t)ds);
+    logf("dns: up on :53 (%s -> %s)", REDIRECT_HOST, g_self_ip);
+    pthread_create(&t, &det, https_thread, (void *)(intptr_t)ls);
     if (hbind == 0)
-        pthread_create(&t3, &det, http_thread, (void *)(intptr_t)hs);
+        pthread_create(&t, &det, http_thread, (void *)(intptr_t)hs);
     pthread_attr_destroy(&det);
     logln("boot: servers launched");
     return NULL;
 }
 
-int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
-    (void)argc;
-    (void)argv;
-    logln("=== jdpair plugin_load ===");
+void jdpair_start(void) {
+    int off = open(PAIRING_OFF_PATH, O_RDONLY, 0);
+    if (off >= 0) {
+        close(off);
+        logln("pairing is turned off (" PAIRING_OFF_PATH " exists)");
+        return;
+    }
     pthread_attr_t det;
     pthread_attr_init(&det);
     pthread_attr_setdetachstate(&det, PTHREAD_CREATE_DETACHED);
     pthread_t b;
     pthread_create(&b, &det, boot_thread, NULL);
     pthread_attr_destroy(&det);
-    return 0;
-}
-int32_t attr_public plugin_unload(int32_t argc, const char *argv[]) {
-    (void)argc;
-    (void)argv;
-    return 0;
-}
-s32 attr_public module_start(s64 argc, const void *args) {
-    (void)argc;
-    (void)args;
-    return 0;
-}
-s32 attr_public module_stop(s64 argc, const void *args) {
-    (void)argc;
-    (void)args;
-    return 0;
 }
