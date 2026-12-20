@@ -10,7 +10,7 @@ more phones running the Just Dance Controller app, and pick the name shown on th
 
 ## Requirements
 
-- A PS4 on firmware 9.00 with GoldHEN
+- A PS4 running GoldHEN
 - Just Dance 2021 (CUSA23976)
 - A free JDMO account from [c0llydoll.com](https://c0llydoll.com)
 - For phone scoring, the Just Dance Controller app on the same Wi-Fi as the PS4
