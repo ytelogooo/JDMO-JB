@@ -17,7 +17,7 @@ on:
 
 env:
   OO_VERSION: v0.5.4                                          # OpenOrbis toolchain release
-  OO_SHA256: ""                                               # its archive's SHA-256 (verified when set)
+  OO_SHA256: 3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526 # toolchain-llvm-18.tar.gz
   GOLDHEN_SDK_COMMIT: bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7  # GoldHEN Plugins SDK commit
 
 # Third-party actions are pinned to full commit SHAs; the comment names the release.
