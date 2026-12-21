@@ -14,7 +14,7 @@
 attr_public const char *g_pluginName = "jdmo_jb";
 attr_public const char *g_pluginDesc = "JDMO online play and phone pairing for Just Dance 2021";
 attr_public const char *g_pluginAuth = "JDMO-JB";
-attr_public uint32_t g_pluginVersion = 0x00000131;
+attr_public uint32_t g_pluginVersion = 0x00000132;
 
 int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
     (void)argc;

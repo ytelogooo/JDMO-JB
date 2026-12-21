@@ -41,12 +41,35 @@ static int slen(const char *s) {
         n++;
     return n;
 }
+/* Each launch starts a fresh log, and a session stops logging at LOG_CAP bytes so nothing on the
+ * network can fill the console's storage through it. */
+#define LOG_CAP (512 * 1024)
+static int g_log_used;
 static void logbuf(const char *s, int len) {
+    if (g_log_used + len > LOG_CAP) {
+        static const char full[] = "log limit reached; nothing more is logged this session\n";
+        if (g_log_used <= LOG_CAP) {
+            g_log_used = LOG_CAP + 1;
+            int fd = open(LOGPATH, O_WRONLY | O_APPEND, 0644);
+            if (fd >= 0) {
+                write(fd, full, sizeof(full) - 1);
+                close(fd);
+            }
+        }
+        return;
+    }
+    g_log_used += len;
     int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, s, len);
         close(fd);
     }
+}
+static void log_reset(void) {
+    int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0)
+        close(fd);
+    g_log_used = 0;
 }
 static void logs(const char *s) {
     logbuf(s, slen(s));
@@ -1577,6 +1600,7 @@ static void try_install_auth(void) {
 }
 
 void npfix_start(void) {
+    log_reset();
     logs("=== JDMO-JB " JDMO_JB_VERSION ": online sign-in ===\n");
     load_online_id();
     int hmgr = 0, hweb = 0, hhttp = 0;

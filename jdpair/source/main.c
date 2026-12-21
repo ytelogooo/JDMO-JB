@@ -8,6 +8,7 @@
  *   :443  HTTPS presents a certificate the phone trusts and relays the pairing request to JDMO
  *               over a verified TLS connection, pointing the reply at this console
  *   :80   HTTP  setup page: certificate download and in-game name form
+ *   :853  DNS over TLS for the iPhone profile, which sends only prod.just-dance.com here
  *
  * The certificate authority is generated on the console the first time the plugin runs. It is
  * limited to just-dance.com, and its private key is discarded once the pairing certificate is signed.
@@ -22,6 +23,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <pthread.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -32,6 +34,7 @@
 #include "jdmo_jb.h"
 #include <orbis/Random.h>
 #include <orbis/Sysmodule.h>
+#include <orbis/libkernel.h>
 
 #include "mbedtls/ssl.h"
 #include "mbedtls/ctr_drbg.h"
@@ -45,6 +48,18 @@
 #include "mbedtls/sha256.h"
 #include "mbedtls/error.h"
 
+/* OpenOrbis' sys/socket.h carries Linux's numbers for these options, but the PS4 kernel is
+ * FreeBSD's and rejects them, which would leave every socket without a timeout. */
+#ifdef __FreeBSD__
+#undef SO_REUSEADDR
+#undef SO_SNDTIMEO
+#undef SO_RCVTIMEO
+#define SO_REUSEADDR 0x0004
+#define SO_SNDTIMEO  0x1005
+#define SO_RCVTIMEO  0x1006
+#define SO_NOSIGPIPE 0x0800
+#endif
+
 #include "ca_bundle.h"
 #include "logo_png.h"
 #define REDIRECT_HOST    "prod.just-dance.com"
@@ -54,17 +69,21 @@
 #define DNS_PORT         53
 #define HTTPS_PORT       443
 #define HTTP_PORT        80
+#define DOT_PORT         853
 #define LOGPATH          "/data/jdpair.log"
 #define PAIRING_OFF_PATH "/data/jdmo_nopair"
 
-#define CA_CERT_PATH    "/data/jdpair_ca.pem"
-#define LEAF_CERT_PATH  "/data/jdpair_leaf.pem"
-#define LEAF_KEY_PATH   "/data/jdpair_leaf_key.pem"
-#define MOBILECONF_PATH "/data/jdpair_ca.mobileconfig"
-#define NAMEPATH        "/data/jdmo_name.txt"
+#define CA_CERT_PATH   "/data/jdpair_ca.pem"
+#define LEAF_CERT_PATH "/data/jdpair_leaf.pem"
+#define LEAF_KEY_PATH  "/data/jdpair_leaf_key.pem"
+/* Left behind by versions before 1.3.2; removed at startup. */
+#define OLD_CA_KEY_PATH     "/data/jdpair_ca_key.pem"
+#define OLD_MOBILECONF_PATH "/data/jdpair_ca.mobileconfig"
+#define NAMEPATH            "/data/jdmo_name.txt"
 
 static char g_self_ip[64] = "0.0.0.0";
 static int g_notified_pair = 0;
+static int g_dot_up = 0;
 
 /* mbedTLS references errno; the plugin keeps its own. */
 static int _jd_errno;
@@ -74,12 +93,35 @@ int *__errno_location(void) {
 
 /* ---- Logging and files --------------------------------------------------- */
 
+/* Each launch starts a fresh log, and a session stops logging at LOG_CAP bytes so nothing on the
+ * network can fill the console's storage through it. */
+#define LOG_CAP (512 * 1024)
+static int g_log_used;
 static void logbuf(const char *s, int len) {
+    if (g_log_used + len > LOG_CAP) {
+        static const char full[] = "log limit reached; nothing more is logged this session\n";
+        if (g_log_used <= LOG_CAP) {
+            g_log_used = LOG_CAP + 1;
+            int fd = open(LOGPATH, O_WRONLY | O_APPEND, 0644);
+            if (fd >= 0) {
+                write(fd, full, sizeof(full) - 1);
+                close(fd);
+            }
+        }
+        return;
+    }
+    g_log_used += len;
     int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, s, len);
         close(fd);
     }
+}
+static void log_reset(void) {
+    int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0)
+        close(fd);
+    g_log_used = 0;
 }
 static void logln(const char *s) {
     char b[600];
@@ -194,70 +236,137 @@ static void rand_uuid(char *out) {
     out[o] = 0;
 }
 
-/* iOS installs a CA from a .mobileconfig profile; Android takes the PEM directly. */
-static void build_mobileconfig_from_pem(const char *pem) {
+/* The iPhone profile installs the console's CA and, when the encrypted DNS listener is up, sends
+ * lookups for the pairing host (and nothing else) to the console over DNS-over-TLS while on Wi-Fi.
+ * It is built per request because it carries the console's current IP. Returns its length, or -1. */
+static int build_mobileconfig(char *xml, int cap) {
+    static unsigned char pem[8192];
     static char b64[8192];
-    int b64len = 0;
+    size_t pemlen = 0;
+    if (read_file(CA_CERT_PATH, pem, sizeof(pem), &pemlen) != 0)
+        return -1;
     const char *B = "-----BEGIN CERTIFICATE-----";
     const char *E = "-----END CERTIFICATE-----";
-    const char *s = strstr(pem, B);
+    const char *s = strstr((const char *)pem, B);
     const char *f = s ? strstr(s, E) : (const char *)0;
-    if (!s || !f) {
-        logln("mobileconfig: no PEM body; skipping");
-        return;
-    }
-    s += strlen(B);
-    for (const char *p = s; p < f && b64len < (int)sizeof(b64) - 1; p++) {
-        char c = *p;
-        if (c != '\r' && c != '\n' && c != ' ' && c != '\t')
-            b64[b64len++] = c;
+    if (!s || !f)
+        return -1;
+    int b64len = 0;
+    for (const char *p = s + strlen(B); p < f && b64len < (int)sizeof(b64) - 1; p++) {
+        if (*p != '\r' && *p != '\n' && *p != ' ' && *p != '\t')
+            b64[b64len++] = *p;
     }
     b64[b64len] = 0;
-    if (b64len <= 0) {
-        logln("mobileconfig: empty PEM body; skipping");
-        return;
-    }
-    char uuid1[40], uuid2[40];
-    rand_uuid(uuid1);
-    rand_uuid(uuid2);
-    static char xml[12288];
-    int n = 0;
-    n += snprintf(xml + n, sizeof(xml) - n,
-                  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-                  "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                  "<plist version=\"1.0\"><dict>\n"
-                  "  <key>PayloadContent</key><array><dict>\n"
-                  "    <key>PayloadType</key><string>com.apple.security.root</string>\n"
-                  "    <key>PayloadVersion</key><integer>1</integer>\n"
-                  "    <key>PayloadIdentifier</key><string>com.jdmo.jdpair.ca</string>\n"
-                  "    <key>PayloadUUID</key><string>%s</string>\n"
-                  "    <key>PayloadDisplayName</key><string>JD Pairing CA</string>\n"
-                  "    <key>PayloadCertificateFileName</key><string>jdpair_ca.cer</string>\n"
-                  "    <key>PayloadContent</key><data>",
-                  uuid2);
+    if (b64len == 0)
+        return -1;
 
-    if (n + (int)b64len < (int)sizeof(xml) - 512) {
-        memcpy(xml + n, b64, b64len);
-        n += (int)b64len;
+    char uuid_profile[40], uuid_ca[40], uuid_dns[40];
+    rand_uuid(uuid_profile);
+    rand_uuid(uuid_ca);
+    rand_uuid(uuid_dns);
+    char dns[1536] = "";
+    if (g_dot_up) {
+        snprintf(dns, sizeof(dns),
+                 "  <dict>\n"
+                 "    <key>PayloadType</key><string>com.apple.dnsSettings.managed</string>\n"
+                 "    <key>PayloadVersion</key><integer>1</integer>\n"
+                 "    <key>PayloadIdentifier</key><string>com.jdmo.jdpair.dns</string>\n"
+                 "    <key>PayloadUUID</key><string>%s</string>\n"
+                 "    <key>PayloadDisplayName</key><string>Just Dance pairing DNS</string>\n"
+                 "    <key>DNSSettings</key><dict>\n"
+                 "      <key>DNSProtocol</key><string>TLS</string>\n"
+                 "      <key>ServerName</key><string>" REDIRECT_HOST "</string>\n"
+                 "      <key>ServerAddresses</key><array><string>%s</string></array>\n"
+                 "      <key>SupplementalMatchDomains</key><array><string>" REDIRECT_HOST
+                 "</string></array>\n"
+                 "    </dict>\n"
+                 "    <key>OnDemandRules</key><array>\n"
+                 "      <dict><key>Action</key><string>Connect</string>"
+                 "<key>InterfaceTypeMatch</key><string>WiFi</string></dict>\n"
+                 "      <dict><key>Action</key><string>Disconnect</string></dict>\n"
+                 "    </array>\n"
+                 "  </dict>\n",
+                 uuid_dns, g_self_ip);
     }
-    n += snprintf(xml + n, sizeof(xml) - n,
-                  "</data>\n"
-                  "  </dict></array>\n"
-                  "  <key>PayloadDisplayName</key><string>JD Pairing CA (this PS4)</string>\n"
-                  "  <key>PayloadIdentifier</key><string>com.jdmo.jdpair</string>\n"
-                  "  <key>PayloadType</key><string>Configuration</string>\n"
-                  "  <key>PayloadUUID</key><string>%s</string>\n"
-                  "  <key>PayloadVersion</key><integer>1</integer>\n"
-                  "</dict></plist>\n",
-                  uuid1);
-    if (write_file(MOBILECONF_PATH, (const unsigned char *)xml, n, 0644) == 0)
-        logln("mobileconfig: written");
-    else
-        logln("mobileconfig: write FAILED");
+    int n = snprintf(xml, cap,
+                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                     "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                     "<plist version=\"1.0\"><dict>\n"
+                     "  <key>PayloadContent</key><array>\n"
+                     "  <dict>\n"
+                     "    <key>PayloadType</key><string>com.apple.security.root</string>\n"
+                     "    <key>PayloadVersion</key><integer>1</integer>\n"
+                     "    <key>PayloadIdentifier</key><string>com.jdmo.jdpair.ca</string>\n"
+                     "    <key>PayloadUUID</key><string>%s</string>\n"
+                     "    <key>PayloadDisplayName</key><string>JD Pairing CA</string>\n"
+                     "    <key>PayloadCertificateFileName</key><string>jdpair_ca.cer</string>\n"
+                     "    <key>PayloadContent</key><data>%s</data>\n"
+                     "  </dict>\n"
+                     "%s"
+                     "  </array>\n"
+                     "  <key>PayloadDisplayName</key><string>Just Dance pairing (this PS4)</string>\n"
+                     "  <key>PayloadIdentifier</key><string>com.jdmo.jdpair</string>\n"
+                     "  <key>PayloadType</key><string>Configuration</string>\n"
+                     "  <key>PayloadUUID</key><string>%s</string>\n"
+                     "  <key>PayloadVersion</key><integer>1</integer>\n"
+                     "</dict></plist>\n",
+                     uuid_ca, b64, dns, uuid_profile);
+    return (n > 0 && n < cap) ? n : -1;
 }
 
-/* nameConstraints extension (critical): permitted subtree dNSName "just-dance.com". */
+/* ---- Certificates -------------------------------------------------------- */
+
+/* mbedTLS is built without calendar time here, so certificate dates are handled with the
+   console clock. A clock before 2025 is treated as unset. */
+#define CLOCK_VALID_FROM 1735689600LL
+static long long days_from_civil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    long long era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
+static long long x509_secs(const mbedtls_x509_time *t) {
+    return days_from_civil(t->year, (unsigned)t->mon, (unsigned)t->day) * 86400LL + t->hour * 3600LL +
+           t->min * 60LL + t->sec;
+}
+static void civil_from_days(long long z, int *y, unsigned *m, unsigned *d) {
+    z += 719468;
+    long long era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1;
+    *m = mp < 10 ? mp + 3 : mp - 9;
+    *y = (int)(yoe + era * 400) + (*m <= 2);
+}
+
+/* Formats a time as YYYYMMDDhhmmss for mbedtls_x509write_crt_set_validity. */
+static void x509_time_str(long long secs, char out[16]) {
+    int y;
+    unsigned m, d;
+    long long days = secs / 86400, rem = secs % 86400;
+    civil_from_days(days, &y, &m, &d);
+    snprintf(out, 16, "%04d%02u%02u%02d%02d%02d", y, m, d, (int)(rem / 3600), (int)(rem / 60 % 60),
+             (int)(rem % 60));
+}
+
+static long long console_time(void) {
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) != 0 || (long long)tv.tv_sec < CLOCK_VALID_FROM)
+        return 0;
+    return (long long)tv.tv_sec;
+}
+
+/* iOS rejects TLS server certificates valid for more than 825 days, so the pairing certificate
+   covers 800 days from the console clock and is replaced, with a new CA, when it nears expiry. */
+#define LEAF_DAYS       800
+#define LEAF_MAX_DAYS   825
+#define LEAF_RENEW_DAYS 30
+
 static const unsigned char NC_OID[] = {0x55, 0x1d, 0x1e};
 static const unsigned char NC_VAL[] = {0x30, 0x14, 0xA0, 0x12, 0x30, 0x10, 0x82, 0x0E, 'j', 'u', 's',
                                        't',  '-',  'd',  'a',  'n',  'c',  'e',  '.',  'c', 'o', 'm'};
@@ -293,7 +402,7 @@ static void set_random_serial(mbedtls_x509write_cert *crt) {
     mbedtls_x509write_crt_set_serial_raw(crt, s, sizeof(s));
 }
 
-/* Creates the console CA and the prod.just-dance.com certificate on first run. */
+/* Creates the console CA and the prod.just-dance.com certificate. */
 static int generate_certs(void) {
     int ok = -1;
     mbedtls_pk_context ca_key, leaf_key;
@@ -303,7 +412,7 @@ static int generate_certs(void) {
     mbedtls_x509write_crt_init(&ca);
     mbedtls_x509write_crt_init(&leaf);
 
-    logln("certs: generating per-console CA + leaf (one-time, ~a few seconds)...");
+    logln("certs: generating per-console CA + leaf (takes a few seconds)...");
     if (gen_rsa_key(&ca_key) != 0) {
         logln("certs: CA keygen FAILED");
         goto done;
@@ -350,7 +459,15 @@ static int generate_certs(void) {
         goto done;
     }
     set_random_serial(&leaf);
-    mbedtls_x509write_crt_set_validity(&leaf, "20200101000000", "20400101000000");
+    {
+        long long now = console_time();
+        if (now == 0)
+            now = CLOCK_VALID_FROM + 86400;
+        char from[16], to[16];
+        x509_time_str(now - 86400, from);
+        x509_time_str(now - 86400 + LEAF_DAYS * 86400LL, to);
+        mbedtls_x509write_crt_set_validity(&leaf, from, to);
+    }
     mbedtls_x509write_crt_set_basic_constraints(&leaf, 0, 0);
     mbedtls_x509write_crt_set_key_usage(&leaf,
                                         MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_ENCIPHERMENT);
@@ -419,12 +536,27 @@ static int load_leaf(void) {
     return 0;
 }
 
+/* True when the loaded certificate is one iOS would reject or is about to expire. */
+static int leaf_needs_renewal(void) {
+    long long from = x509_secs(&g_srvcrt.valid_from), to = x509_secs(&g_srvcrt.valid_to);
+    if (to - from > LEAF_MAX_DAYS * 86400LL)
+        return 1;
+    long long now = console_time();
+    return now != 0 && now > to - LEAF_RENEW_DAYS * 86400LL;
+}
+
 static int ensure_certs(void) {
     mbedtls_x509_crt_init(&g_srvcrt);
     mbedtls_pk_init(&g_srvkey);
 
-    if (load_leaf() != 0) {
-        logln("certs: none found (or unreadable) -> generating");
+    int have = load_leaf() == 0;
+    if (have && leaf_needs_renewal()) {
+        logln("certs: replacing the certificate (expiring, or too long-lived for iOS); "
+              "set up the phone again");
+        have = 0;
+    }
+    if (!have) {
+        logln("certs: none usable -> generating");
         mbedtls_x509_crt_free(&g_srvcrt);
         mbedtls_pk_free(&g_srvkey);
         mbedtls_x509_crt_init(&g_srvcrt);
@@ -437,14 +569,6 @@ static int ensure_certs(void) {
         logln("certs: loaded existing leaf from /data");
     }
 
-    {
-        static unsigned char cabuf[8192];
-        size_t calen = 0;
-        if (read_file(CA_CERT_PATH, cabuf, sizeof(cabuf), &calen) == 0)
-            build_mobileconfig_from_pem((const char *)cabuf);
-        else
-            logln("mobileconfig: CA cert unreadable; skipping");
-    }
     return 0;
 }
 
@@ -606,6 +730,19 @@ static int dns_answer_local(const unsigned char *q, int qend, int qtype, unsigne
     return n;
 }
 
+/* Builds a REFUSED reply that echoes the question. */
+static int dns_answer_refused(const unsigned char *q, int qend, unsigned char *out) {
+    out[0] = q[0];
+    out[1] = q[1];
+    out[2] = 0x80 | (q[2] & 0x01);
+    out[3] = 0x05;
+    out[4] = 0;
+    out[5] = 1;
+    memset(out + 6, 0, 6);
+    memcpy(out + 12, q + 12, qend - 12);
+    return qend;
+}
+
 /* Several of these run on the same socket, so one slow upstream reply never holds up the others. */
 static void *dns_thread(void *arg) {
     int s = (int)(intptr_t)arg;
@@ -639,6 +776,16 @@ static void *dns_thread(void *arg) {
 }
 
 /* ---- HTTP setup page (:80) ----------------------------------------------- */
+
+/* A 1x1 transparent PNG. The setup page loads it from the pairing host over HTTP and HTTPS to
+ * check that the phone's lookups reach the console and that it trusts the certificate. */
+#define CHECK_PATH "/jdmo-check.png"
+static const unsigned char CHECK_PNG[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+    0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+    0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+    0xda, 0x63, 0x60, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7a, 0xa8,
+    0x57, 0x50, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
 #define DEFAULT_NAME   "JDMOPlayer"
 #define NAME_MAX_LEN   16
@@ -716,13 +863,16 @@ static const char PAGE_CSS[] =
     ".note{background:rgba(234,179,8,.06);border-color:rgba(234,179,8,.2)}"
     ".note:hover{background:rgba(234,179,8,.1);border-color:rgba(234,179,8,.3)}"
     ".note h2{background:none;color:#fde68a}"
+    ".ok{color:#86efac;font-weight:600}.bad{color:#fca5a5;font-weight:600}"
     "footer{color:#4b5563;font-size:12px;margin-top:2rem;text-align:center}"
     "body.leaving main{opacity:0;transform:translateY(-6px)}"
     "@keyframes fadeIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}"
     "@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}"
     ".crumbs,h1,.sub,.card,main>p,footer{opacity:1}}";
 
-/* Fades the page out before same-site navigation. Certificate downloads are left alone. */
+/* Fades the page out before same-site navigation (certificate downloads are left alone) and runs
+ * the setup check: loading the check image through the pairing host over HTTP shows whether the
+ * phone's lookups reach the console, and over HTTPS whether the phone trusts the certificate. */
 static const char PAGE_JS[] =
     "(function(){"
     "var b=document.body,D=200;"
@@ -734,7 +884,16 @@ static const char PAGE_JS[] =
     "go(function(){location.href=a.href})});"
     "var f=document.querySelector('form');"
     "if(f)f.addEventListener('submit',function(e){e.preventDefault();go(function(){f.submit()})});"
-    "addEventListener('pageshow',function(){b.classList.remove('leaving')})"
+    "addEventListener('pageshow',function(){b.classList.remove('leaving')});"
+    "var c1=document.getElementById('c1'),c2=document.getElementById('c2');"
+    "function probe(u,cb){var i=new Image(),d=0,t=setTimeout(function(){end(0)},6000);"
+    "function end(v){if(d)return;d=1;clearTimeout(t);cb(v)}"
+    "i.onload=function(){end(1)};i.onerror=function(){end(0)};i.src=u+'?r='+Math.random()}"
+    "function show(e,ok,txt){e.textContent=txt;e.className=ok?'ok':'bad'}"
+    "if(c1)probe('http://" REDIRECT_HOST CHECK_PATH "',function(a){"
+    "if(!a){show(c1,0,'no');show(c2,0,'not checked yet');return}"
+    "show(c1,1,'yes');"
+    "probe('https://" REDIRECT_HOST CHECK_PATH "',function(t){show(c2,t,t?'yes':'no')})})"
     "})();";
 
 static const char NAME_REMINDER[] =
@@ -745,13 +904,23 @@ static const char NAME_REMINDER[] =
 enum page_id { PAGE_SETUP, PAGE_NAME };
 
 static char g_csp[384];
-static char g_page[12288]; /* the HTTP server handles one request at a time */
+static char g_page[16384]; /* the HTTP server handles one request at a time */
 
-/* A client that connects and goes quiet must not stall the single-threaded servers. */
-static void set_io_timeouts(int fd) {
+/* Timeouts so a peer that goes quiet can't stall the single-threaded servers, and no SIGPIPE when
+ * a peer has already closed the connection, which would otherwise end the game. */
+static void set_socket_options(int fd) {
+    static int warned;
     struct timeval tv = {10, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int r = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    r |= setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    int yes = 1;
+    r |= setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
+    if (r != 0 && !warned) {
+        warned = 1;
+        logln("net: socket options unavailable");
+    }
 }
 
 static void send_all(int fd, const void *buf, size_t len) {
@@ -800,15 +969,14 @@ static void send_logo(int cfd) {
 }
 
 static void send_mobileconfig(int cfd) {
-    int fd = open(MOBILECONF_PATH, O_RDONLY, 0);
-    if (fd >= 0) {
-        close(fd);
-    } else {
-        static unsigned char pem[8192];
-        if (read_file(CA_CERT_PATH, pem, sizeof(pem), NULL) == 0)
-            build_mobileconfig_from_pem((const char *)pem);
+    static char xml[12288];
+    int n = build_mobileconfig(xml, sizeof(xml));
+    if (n < 0) {
+        logln("http: profile unavailable");
+        send_status(cfd, "404 Not Found");
+        return;
     }
-    send_file(cfd, "application/x-apple-aspen-config", MOBILECONF_PATH);
+    send_response(cfd, "application/x-apple-aspen-config", "Cache-Control: no-store\r\n", xml, (size_t)n);
 }
 
 static void sha256_b64(const char *text, char *out, size_t cap) {
@@ -820,14 +988,16 @@ static void sha256_b64(const char *text, char *out, size_t cap) {
     out[olen] = 0;
 }
 
-/* Only our own CSS and JS may run, fonts come from OnlineWebFonts and images from the console. */
+/* Only our own CSS and JS may run, fonts come from OnlineWebFonts and images from the console
+ * (directly, or through the pairing host for the setup check). */
 static void build_csp(void) {
     char css_hash[48], js_hash[48];
     sha256_b64(PAGE_CSS, css_hash, sizeof(css_hash));
     sha256_b64(PAGE_JS, js_hash, sizeof(js_hash));
     snprintf(
         g_csp, sizeof(g_csp),
-        "default-src 'none'; style-src 'sha256-%s'; script-src 'sha256-%s'; img-src 'self'; "
+        "default-src 'none'; style-src 'sha256-%s'; script-src 'sha256-%s'; "
+        "img-src 'self' http://" REDIRECT_HOST " https://" REDIRECT_HOST "; "
         "font-src https://db.onlinewebfonts.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         css_hash, js_hash);
 }
@@ -888,9 +1058,9 @@ static void parse_target(const char *req, char *out, size_t cap) {
     }
 }
 
-/* Requests must be addressed to the console IP, which defeats DNS rebinding. */
-static int host_is_console(const char *req) {
-    char host[80] = {0};
+/* Copies the Host header value, without a ":80" port, into host. */
+static void request_host(const char *req, char *host, size_t cap) {
+    host[0] = 0;
     const char *end = strstr(req, "\r\n\r\n");
     for (const char *h = req; !end || h < end;) {
         const char *eol = strstr(h, "\r\n");
@@ -901,7 +1071,7 @@ static int host_is_console(const char *req) {
             while (*v == ' ' || *v == '\t')
                 v++;
             size_t len = (size_t)(eol - v);
-            if (len > 0 && len < sizeof(host)) {
+            if (len > 0 && len < cap) {
                 memcpy(host, v, len);
                 host[len] = 0;
             }
@@ -912,7 +1082,6 @@ static int host_is_console(const char *req) {
     char *port = strchr(host, ':');
     if (port && strcmp(port, ":80") == 0)
         *port = 0;
-    return strcmp(host, g_self_ip) == 0;
 }
 
 /* Returns the raw value of `key` in a query string, terminated by '&' or the end of the string. */
@@ -984,26 +1153,47 @@ static int load_name(char out[NAME_MAX_LEN + 1]) {
 static void page_setup(int cfd) {
     char name[NAME_MAX_LEN + 1];
     int have = load_name(name) > 0;
-    char body[3072];
+    char dns[640];
+    if (g_dot_up)
+        snprintf(dns, sizeof(dns),
+                 "<div class=\"card\"><h2>2. Android: point DNS at the PS4</h2>"
+                 "<p>In this phone's Wi-Fi settings, set the DNS server to <b>%s</b> and leave the second "
+                 "one empty.</p><p class=\"muted\">iPhones and iPads skip this step: the profile already "
+                 "sends Just Dance to the PS4.</p></div>",
+                 g_self_ip);
+    else
+        snprintf(dns, sizeof(dns),
+                 "<div class=\"card\"><h2>2. Point DNS at the PS4</h2>"
+                 "<p>In this phone's Wi-Fi settings, set the DNS server to <b>%s</b> and leave the second "
+                 "one empty.</p></div>",
+                 g_self_ip);
+    char body[4096];
     snprintf(
         body, sizeof(body),
         "<h1>Just Dance pairing</h1>"
         "<p class=\"sub\">Set up this phone to score in <b>Just Dance 2021</b> on your PS4.</p>%s"
         "<div class=\"card\"><h2>1. Install the certificate</h2><ul>"
         "<li><b>iPhone or iPad:</b> tap <a href=\"/ca.mobileconfig\">Install profile</a>, then install "
-        "JD Pairing CA in Settings &rsaquo; General &rsaquo; VPN &amp; Device Management. Turn it on in "
+        "it in Settings &rsaquo; General &rsaquo; VPN &amp; Device Management. Turn on JD Pairing CA in "
         "Settings &rsaquo; General &rsaquo; About &rsaquo; Certificate Trust Settings.</li>"
         "<li><b>Android:</b> download <a href=\"/ca.pem\">the certificate</a> and install it in "
         "Settings &rsaquo; Security &rsaquo; Encryption &amp; credentials &rsaquo; Install a certificate "
         "&rsaquo; CA certificate.</li></ul>"
         "<p class=\"muted\">This certificate was made by your PS4 and only works for Just Dance "
         "pairing.</p></div>"
-        "<div class=\"card\"><h2>2. Point DNS at the PS4</h2>"
-        "<p>In your Wi-Fi settings, set this phone's DNS server to <b>%s</b>.</p></div>"
-        "<div class=\"card\"><h2>3. Your name</h2><p>%s%s%s</p>"
+        "%s"
+        "<div class=\"card\"><h2>3. Check this phone</h2>"
+        "<p>Just Dance reaches the PS4: <span id=\"c1\">checking</span></p>"
+        "<p>Certificate trusted: <span id=\"c2\">checking</span></p>"
+        "<p class=\"muted\">Reload this page after each change. If the first says no, redo step 1 on an "
+        "iPhone or step 2 on Android. If only the second says no, turn the certificate on in "
+        "Certificate Trust Settings (iPhone) or install it again (Android). Safari with iCloud Private "
+        "Relay or a content blocker can say no even when the phone is set up, so try another browser "
+        "if only Safari does.</p></div>"
+        "<div class=\"card\"><h2>4. Your name</h2><p>%s%s%s</p>"
         "<a class=\"btn\" href=\"/name\">%s</a></div>",
-        have ? "" : NAME_REMINDER, g_self_ip, have ? "You're playing as <b>" : "No name set yet.",
-        have ? name : "", have ? "</b>." : "", have ? "Change name" : "Choose a name");
+        have ? "" : NAME_REMINDER, dns, have ? "You're playing as <b>" : "No name set yet.", have ? name : "",
+        have ? "</b>." : "", have ? "Change name" : "Choose a name");
     send_page(cfd, PAGE_SETUP, "Phone pairing", body);
 }
 
@@ -1094,7 +1284,15 @@ static void http_handle(int cfd) {
     parse_target(req, target, sizeof(target));
     log_request(target);
 
-    if (!host_is_console(req)) {
+    /* Requests must be addressed to the console IP, which defeats DNS rebinding. The only
+     * exception is the check image, which the setup page loads through the pairing host. */
+    char host[80];
+    request_host(req, host, sizeof(host));
+    if (path_is(target, CHECK_PATH) && strcasecmp(host, REDIRECT_HOST) == 0) {
+        send_response(cfd, "image/png", "Cache-Control: no-store\r\n", CHECK_PNG, sizeof(CHECK_PNG));
+        return;
+    }
+    if (strcmp(host, g_self_ip) != 0) {
         send_status(cfd, "421 Misdirected Request");
         logln("http: wrong Host header -> refused");
         return;
@@ -1130,7 +1328,7 @@ static void *http_thread(void *arg) {
         if (cfd < 0)
             continue;
         if (is_lan_addr(&cli)) {
-            set_io_timeouts(cfd);
+            set_socket_options(cfd);
             http_handle(cfd);
         }
         close(cfd);
@@ -1139,31 +1337,34 @@ static void *http_thread(void *arg) {
 
 /* ---- Pairing relay (:443) ------------------------------------------------ */
 
+/* A TLS connection with a deadline for everything it reads, so a peer that trickles bytes can't
+ * hold the thread past it. */
+struct conn {
+    int fd;
+    long long deadline_ms;
+};
+
+static long long now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
 static int bio_send(void *ctx, const unsigned char *buf, size_t len) {
-    int fd = (int)(intptr_t)ctx;
-    ssize_t n = send(fd, buf, len, 0);
+    struct conn *c = ctx;
+    ssize_t n = send(c->fd, buf, len, 0);
     return (n < 0) ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
 }
 static int bio_recv(void *ctx, unsigned char *buf, size_t len) {
-    int fd = (int)(intptr_t)ctx;
-    ssize_t n = recv(fd, buf, len, 0);
+    struct conn *c = ctx;
+    long long wait = c->deadline_ms - now_ms();
+    struct pollfd pf = {c->fd, POLLIN, 0};
+    if (wait <= 0 || poll(&pf, 1, (int)wait) <= 0)
+        return MBEDTLS_ERR_SSL_TIMEOUT;
+    ssize_t n = recv(c->fd, buf, len, 0);
     return (n < 0) ? MBEDTLS_ERR_SSL_INTERNAL_ERROR : (int)n;
 }
 
-/* mbedTLS is built without calendar time here, so certificate dates are checked against the
-   console clock. If the clock is clearly unset (before 2025) the date check is skipped. */
-static long long days_from_civil(int y, unsigned m, unsigned d) {
-    y -= m <= 2;
-    long long era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + (long long)doe - 719468;
-}
-static long long x509_secs(const mbedtls_x509_time *t) {
-    return days_from_civil(t->year, (unsigned)t->mon, (unsigned)t->day) * 86400LL + t->hour * 3600LL +
-           t->min * 60LL + t->sec;
-}
 static int jd_verify_dates(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
     (void)ctx;
     (void)depth;
@@ -1171,7 +1372,7 @@ static int jd_verify_dates(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t
     if (gettimeofday(&tv, NULL) != 0)
         return 0;
     long long now = (long long)tv.tv_sec;
-    if (now < 1735689600LL)
+    if (now < CLOCK_VALID_FROM)
         return 0;
     if (now > x509_secs(&crt->valid_to))
         *flags |= MBEDTLS_X509_BADCERT_EXPIRED;
@@ -1189,8 +1390,7 @@ static int proxy_to_jmcs(const char *req, int reqlen, char *resp, int respcap) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
-    struct timeval tv = {8, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    set_socket_options(fd);
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
@@ -1218,7 +1418,8 @@ static int proxy_to_jmcs(const char *req, int reqlen, char *resp, int respcap) {
     mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &g_drbg);
     mbedtls_ssl_setup(&ssl, &conf);
     mbedtls_ssl_set_hostname(&ssl, JMCS_UPSTREAM);
-    mbedtls_ssl_set_bio(&ssl, (void *)(intptr_t)fd, bio_send, bio_recv, NULL);
+    struct conn up = {fd, now_ms() + 15000};
+    mbedtls_ssl_set_bio(&ssl, &up, bio_send, bio_recv, NULL);
     if (mbedtls_ssl_handshake(&ssl) != 0) {
         logf("proxy: JDMO handshake failed (cert verify flags 0x%x)",
              (unsigned)mbedtls_ssl_get_verify_result(&ssl));
@@ -1256,6 +1457,19 @@ done:
     return ret;
 }
 
+/* Logs why a phone's handshake failed. A failure after the certificate was sent almost always means
+ * the phone doesn't trust it; a failure while reading the hello points at the protocol. */
+static void log_handshake_error(const char *who, mbedtls_ssl_context *ssl, int ret) {
+    int st = ssl->MBEDTLS_PRIVATE(state);
+    int alert = ret == MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE ? ssl->MBEDTLS_PRIVATE(in_msg)[1] : 0;
+    int cert_sent = st == MBEDTLS_SSL_CLIENT_CERTIFICATE || st == MBEDTLS_SSL_CLIENT_KEY_EXCHANGE ||
+                    st == MBEDTLS_SSL_CLIENT_FINISHED || st == MBEDTLS_SSL_END_OF_EARLY_DATA ||
+                    st == MBEDTLS_SSL_CLIENT_CERTIFICATE_VERIFY ||
+                    st == MBEDTLS_SSL_CLIENT_CHANGE_CIPHER_SPEC;
+    logf("%s: handshake failed at step %d (-0x%04x, alert %d)%s", who, st, (unsigned)-ret, alert,
+         cert_sent ? ": the phone rejected the certificate" : "");
+}
+
 /* Handles one phone connection: /sessions/ requests go to JDMO and the returned pairingUrl is
    rewritten to this console. All buffers are bounded; oversized requests are rejected. */
 static void handle_client(int cfd) {
@@ -1268,9 +1482,11 @@ static void handle_client(int cfd) {
     mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &g_drbg);
     mbedtls_ssl_conf_own_cert(&conf, &g_srvcrt, &g_srvkey);
     mbedtls_ssl_setup(&ssl, &conf);
-    mbedtls_ssl_set_bio(&ssl, (void *)(intptr_t)cfd, bio_send, bio_recv, NULL);
-    if (mbedtls_ssl_handshake(&ssl) != 0) {
-        logln("tls: client handshake failed");
+    struct conn phone = {cfd, now_ms() + 10000};
+    mbedtls_ssl_set_bio(&ssl, &phone, bio_send, bio_recv, NULL);
+    int hs = mbedtls_ssl_handshake(&ssl);
+    if (hs != 0) {
+        log_handshake_error("tls", &ssl, hs);
         goto done;
     }
 
@@ -1301,7 +1517,8 @@ static void handle_client(int cfd) {
         if (L > 200)
             L = 200;
         char line[220];
-        memcpy(line, req, L);
+        for (int i = 0; i < L; i++)
+            line[i] = (req[i] >= 0x20 && req[i] < 0x7f) ? req[i] : '.';
         line[L] = 0;
         logf("tls: %s", line);
     }
@@ -1454,6 +1671,16 @@ static void handle_client(int cfd) {
             mbedtls_ssl_write(&ssl, (const unsigned char *)e, strlen(e));
             logln("tls: proxy FAILED");
         }
+    } else if (strncmp(req, "GET " CHECK_PATH, 4 + strlen(CHECK_PATH)) == 0) {
+        static char img[256];
+        int il = snprintf(img, sizeof(img),
+                          "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: %u\r\n"
+                          "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                          (unsigned)sizeof(CHECK_PNG));
+        if (il > 0 && il + (int)sizeof(CHECK_PNG) < (int)sizeof(img)) {
+            memcpy(img + il, CHECK_PNG, sizeof(CHECK_PNG));
+            mbedtls_ssl_write(&ssl, (const unsigned char *)img, il + (int)sizeof(CHECK_PNG));
+        }
     } else {
         const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
                          "2\r\nConnection: close\r\n\r\n{}";
@@ -1465,25 +1692,131 @@ done:
     mbedtls_ssl_config_free(&conf);
     close(cfd);
 }
-static void *https_thread(void *arg) {
-    int ls = (int)(intptr_t)arg;
+/* ---- Encrypted DNS for the iPhone profile (:853) ------------------------- */
+
+/* Reads exactly len bytes; returns 0, or -1 on error, close or timeout. */
+static int ssl_read_exact(mbedtls_ssl_context *ssl, unsigned char *buf, int len) {
+    int got = 0;
+    while (got < len) {
+        int rd = mbedtls_ssl_read(ssl, buf + got, len - got);
+        if (rd == MBEDTLS_ERR_SSL_WANT_READ || rd == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (rd <= 0)
+            return -1;
+        got += rd;
+    }
+    return 0;
+}
+
+/* DNS over TLS (RFC 7858). Only the pairing host is answered; anything else is refused, since the
+ * profile only sends that one name here. The connection is closed once the phone goes quiet so the
+ * pairing relay, which shares this thread, is never kept waiting. */
+static void handle_dot_client(int cfd) {
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_ssl_init(&ssl);
+    mbedtls_ssl_config_init(&conf);
+    mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                MBEDTLS_SSL_PRESET_DEFAULT);
+    mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &g_drbg);
+    mbedtls_ssl_conf_own_cert(&conf, &g_srvcrt, &g_srvkey);
+    mbedtls_ssl_setup(&ssl, &conf);
+    struct conn phone = {cfd, now_ms() + 4000};
+    mbedtls_ssl_set_bio(&ssl, &phone, bio_send, bio_recv, NULL);
+    int hs = mbedtls_ssl_handshake(&ssl);
+    if (hs != 0) {
+        log_handshake_error("dot", &ssl, hs);
+        goto done;
+    }
+    for (int answered = 0; answered < 16; answered++) {
+        /* After the first answer, wait briefly for pipelined queries, then hand the thread back. */
+        if (answered > 0 && !mbedtls_ssl_check_pending(&ssl)) {
+            struct pollfd pf = {cfd, POLLIN, 0};
+            if (poll(&pf, 1, 300) <= 0)
+                break;
+        }
+        unsigned char lenb[2], q[512], r[600];
+        if (ssl_read_exact(&ssl, lenb, 2) != 0)
+            break;
+        int qlen = (lenb[0] << 8) | lenb[1];
+        if (qlen <= 12 || qlen > (int)sizeof(q) || ssl_read_exact(&ssl, q, qlen) != 0)
+            break;
+        if (q[2] & 0x80)
+            break;
+        char name[256];
+        int t = dns_qname(q, qlen, name, sizeof(name));
+        int standard = (q[2] & 0x78) == 0 && q[4] == 0 && q[5] == 1;
+        if (t < 0 || t + 5 > qlen || !standard)
+            break;
+        int qtype = (q[t + 1] << 8) | q[t + 2];
+        int rn;
+        if (strcmp(name, REDIRECT_HOST) == 0) {
+            rn = dns_answer_local(q, t + 5, qtype, r + 2);
+            if (qtype == DNS_TYPE_A)
+                logf("dot: %s -> %s", name, g_self_ip);
+        } else {
+            rn = dns_answer_refused(q, t + 5, r + 2);
+        }
+        r[0] = (unsigned char)(rn >> 8);
+        r[1] = (unsigned char)rn;
+        int off = 0, total = rn + 2;
+        while (off < total) {
+            int w = mbedtls_ssl_write(&ssl, r + off, total - off);
+            if (w == MBEDTLS_ERR_SSL_WANT_READ || w == MBEDTLS_ERR_SSL_WANT_WRITE)
+                continue;
+            if (w <= 0)
+                goto done;
+            off += w;
+        }
+    }
+done:
+    mbedtls_ssl_close_notify(&ssl);
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    close(cfd);
+}
+
+/* mbedTLS is built without thread support, so the relay and the DNS-over-TLS listener share one
+ * thread and handle one connection at a time. */
+static int g_tls_sock = -1, g_dot_sock = -1;
+
+static void *tls_thread(void *arg) {
+    (void)arg;
+    int ls = g_tls_sock, dot = g_dot_sock;
     if (listen(ls, 8) < 0) {
         logln("tls: listen failed");
         return NULL;
     }
+    if (dot >= 0 && listen(dot, 8) < 0) {
+        logln("dot: listen failed");
+        close(dot);
+        dot = -1;
+    }
     logln("tls: up on :443 - ready!");
+    if (dot >= 0)
+        logln("dot: up on :853 (iPhone profile DNS)");
     for (;;) {
-        struct sockaddr_in cli;
-        socklen_t cl = sizeof(cli);
-        int cfd = accept(ls, (struct sockaddr *)&cli, &cl);
-        if (cfd < 0)
+        struct pollfd pf[2] = {{ls, POLLIN, 0}, {dot, POLLIN, 0}};
+        if (poll(pf, dot >= 0 ? 2 : 1, -1) <= 0)
             continue;
-        if (!is_lan_addr(&cli)) {
-            close(cfd);
-            continue;
+        for (int i = 0; i < 2; i++) {
+            if (pf[i].fd < 0 || !(pf[i].revents & POLLIN))
+                continue;
+            struct sockaddr_in cli;
+            socklen_t cl = sizeof(cli);
+            int cfd = accept(pf[i].fd, (struct sockaddr *)&cli, &cl);
+            if (cfd < 0)
+                continue;
+            if (!is_lan_addr(&cli)) {
+                close(cfd);
+                continue;
+            }
+            set_socket_options(cfd);
+            if (i == 0)
+                handle_client(cfd);
+            else
+                handle_dot_client(cfd);
         }
-        set_io_timeouts(cfd);
-        handle_client(cfd);
     }
 }
 
@@ -1507,9 +1840,41 @@ static void detect_self_ip(void) {
     close(s);
 }
 
+/* Shows a PS4 notification. */
+static void notify(const char *text) {
+    static OrbisNotificationRequest req;
+    memset(&req, 0, sizeof(req));
+    req.type = NotificationRequest;
+    req.targetId = -1;
+    req.useIconImageUri = 1;
+    snprintf(req.message, sizeof(req.message), "%s", text);
+    snprintf(req.iconUri, sizeof(req.iconUri), "%s", TEX_ICON_SYSTEM);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+/* Binds a listening socket on the given port. Returns the socket, or -1. */
+static int bind_port(int type, int port) {
+    int fd = socket(AF_INET, type, 0);
+    if (fd < 0)
+        return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = INADDR_ANY;
+    a.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 /* Binds the privileged ports with temporary root, then drops privileges before serving. */
 static void *boot_thread(void *arg) {
     (void)arg;
+    log_reset();
     logln("=== JDMO-JB " JDMO_JB_VERSION ": phone pairing ===");
     sceSysmoduleLoadModule(ORBIS_SYSMODULE_RANDOM);
     detect_self_ip();
@@ -1519,46 +1884,25 @@ static void *boot_thread(void *arg) {
     memset(&jb, 0, sizeof(jb));
     int jr = sys_sdk_jailbreak(&jb);
 
-    int yes = 1;
-    int ds = socket(AF_INET, SOCK_DGRAM, 0);
-    if (ds >= 0)
-        setsockopt(ds, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in da;
-    memset(&da, 0, sizeof(da));
-    da.sin_family = AF_INET;
-    da.sin_addr.s_addr = INADDR_ANY;
-    da.sin_port = htons(DNS_PORT);
-    int dbind = (ds >= 0) ? bind(ds, (struct sockaddr *)&da, sizeof(da)) : -1;
-
-    int ls = socket(AF_INET, SOCK_STREAM, 0);
-    if (ls >= 0)
-        setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in la;
-    memset(&la, 0, sizeof(la));
-    la.sin_family = AF_INET;
-    la.sin_addr.s_addr = INADDR_ANY;
-    la.sin_port = htons(HTTPS_PORT);
-    int lbind = (ls >= 0) ? bind(ls, (struct sockaddr *)&la, sizeof(la)) : -1;
-
-    int hs = socket(AF_INET, SOCK_STREAM, 0);
-    if (hs >= 0)
-        setsockopt(hs, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in ha;
-    memset(&ha, 0, sizeof(ha));
-    ha.sin_family = AF_INET;
-    ha.sin_addr.s_addr = INADDR_ANY;
-    ha.sin_port = htons(HTTP_PORT);
-    int hbind = (hs >= 0) ? bind(hs, (struct sockaddr *)&ha, sizeof(ha)) : -1;
+    int ds = bind_port(SOCK_DGRAM, DNS_PORT);
+    int ls = bind_port(SOCK_STREAM, HTTPS_PORT);
+    int hs = bind_port(SOCK_STREAM, HTTP_PORT);
+    int ts = bind_port(SOCK_STREAM, DOT_PORT);
 
     sys_sdk_unjailbreak(&jb);
     /* Logged afterwards: the log file is not writable while the credentials are elevated. */
     logf("jailbreak %s", jr == 0 ? "OK" : "returned nonzero");
-    logln(dbind == 0 ? "bind :53 OK" : "bind :53 FAILED");
-    logln(lbind == 0 ? "bind :443 OK" : "bind :443 FAILED");
-    logln(hbind == 0 ? "bind :80 OK" : "bind :80 FAILED (CA still reachable via FTP)");
+    logln(ds >= 0 ? "bind :53 OK" : "bind :53 FAILED");
+    logln(ls >= 0 ? "bind :443 OK" : "bind :443 FAILED");
+    logln(hs >= 0 ? "bind :80 OK" : "bind :80 FAILED (CA still reachable via FTP)");
+    logln(ts >= 0 ? "bind :853 OK" : "bind :853 FAILED (iPhones need manual DNS)");
     logln("privileges dropped");
 
-    if (dbind != 0 || lbind != 0) {
+    if (unlink(OLD_CA_KEY_PATH) == 0)
+        logln("removed the CA key left by an older version");
+    unlink(OLD_MOBILECONF_PATH);
+
+    if (ds < 0 || ls < 0) {
         logln("FATAL: could not bind :53/:443; aborting");
         return NULL;
     }
@@ -1602,11 +1946,19 @@ static void *boot_thread(void *arg) {
     for (int i = 0; i < DNS_WORKERS; i++)
         pthread_create(&t, &det, dns_thread, (void *)(intptr_t)ds);
     logf("dns: up on :53 (%s -> %s)", REDIRECT_HOST, g_self_ip);
-    pthread_create(&t, &det, https_thread, (void *)(intptr_t)ls);
-    if (hbind == 0)
+    g_tls_sock = ls;
+    g_dot_sock = ts;
+    g_dot_up = ts >= 0;
+    pthread_create(&t, &det, tls_thread, NULL);
+    if (hs >= 0)
         pthread_create(&t, &det, http_thread, (void *)(intptr_t)hs);
     pthread_attr_destroy(&det);
     logln("boot: servers launched");
+    if (hs >= 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Phone setup for Just Dance:\nhttp://%s", g_self_ip);
+        notify(msg);
+    }
     return NULL;
 }
 

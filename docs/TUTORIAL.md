@@ -70,29 +70,38 @@ certificate for your console.
 
 ### 1. Install the certificate on your phone
 
-You can find the PS4's IP address under Settings > Network > View Connection Status. With the game
-running, open that address in your phone's browser, for example http://192.168.1.110/.
+When the game starts, a notification on the PS4 shows the setup address, for example
+http://192.168.1.110. Open it in your phone's browser while the game is running. You can also find
+the PS4's IP address under Settings > Network > View Connection Status.
 
 On an iPhone or iPad, tap Install profile, then go to Settings > General > VPN & Device Management
-and install JD Pairing CA. Finally, turn it on in Settings > General > About > Certificate Trust
-Settings.
+and install it. Finally, turn on JD Pairing CA in Settings > General > About > Certificate Trust
+Settings. The profile also sends Just Dance's pairing lookups to the PS4, so there's no DNS to set:
+skip step 2.
 
 On Android, download the certificate from the page and install it from Settings > Security >
 Encryption & credentials > Install a certificate > CA certificate.
 
 The certificate was made by your console and only works for Just Dance pairing.
 
-### 2. Point your phone's DNS at the PS4
+### 2. Android: point your phone's DNS at the PS4
 
-On an iPhone, go to Wi-Fi, tap your network, choose Configure DNS > Manual, remove the existing
-servers and add the PS4's IP. On Android, open your Wi-Fi network's settings, switch IP settings to
-Static, set DNS 1 to the PS4's IP and leave DNS 2 empty.
+Open your Wi-Fi network's settings, switch IP settings to Static, set DNS 1 to the PS4's IP and leave
+DNS 2 empty.
 
 Don't add a second DNS server: some phones would then send the pairing lookup there and skip the
 PS4. While the game is running the rest of your internet works as usual, with only Just Dance pairing
 handled by the PS4. When the game is closed the phone can't look anything up on this Wi-Fi, so set DNS
-back to automatic when you're done playing. If you can, give the PS4 a fixed IP in your router so the
-address you enter here stays the same.
+back to automatic when you're done playing.
+
+On an iPhone the profile only covers Just Dance's pairing lookups, and only on Wi-Fi. The rest of the
+phone's internet never goes through the PS4, so there's nothing to undo after playing.
+
+If you can, give the PS4 a fixed IP in your router. The address is part of the setup, so if it
+changes, install the profile again on an iPhone, or change the DNS on Android.
+
+Back on the setup page, the Check this phone section shows whether Just Dance reaches the PS4 and
+whether the certificate is trusted. Reload the page after each change until both say yes.
 
 ### 3. Pair
 
@@ -111,17 +120,21 @@ connection, and a wrong clock breaks that check. If linking worked before and ha
 link the account again by deleting jdmo_pk.bin, jdmo_cred.bin and jdmo_uh.txt from /data/, repeating
 step 3 and launching the game.
 
-If the phone won't pair, check that its DNS is set to the PS4's IP and that the certificate is both
-installed and trusted. The page on the PS4's address only works while the game is running. Some
+If the phone won't pair, open the setup page and look at the Check this phone section. It tells you
+whether the phone's lookups reach the PS4 and whether the certificate is trusted. For security the
+PS4 makes a new certificate about every two years. When that happens the check says no, and you
+install the profile or certificate again from the setup page. The page on the PS4's address only works while the game is running. Some
 Android apps ignore installed certificates, but pairing with the on-screen code usually still works.
 
 When asking for help, you can share the logs at /data/jdmo_npfix.log and /data/jdpair.log. They
-don't contain your login details or IP address.
+don't contain your login details or IP address. Both start fresh each time the game launches, so copy
+them before starting the game again.
 
 If your copy of the game isn't CUSA23976, use its own title ID in plugins.ini.
 
 ## Removing it
 
-Delete the plugin lines from plugins.ini. On your phone, remove the JD Pairing CA certificate and
-set DNS back to automatic. To wipe everything from the PS4, delete the jdmo_ and jdpair_ files in
+Delete the plugin lines from plugins.ini. On an iPhone, remove the Just Dance pairing profile in
+Settings > General > VPN & Device Management. On Android, remove the JD Pairing CA certificate and set
+DNS back to automatic. To wipe everything from the PS4, delete the jdmo_ and jdpair_ files in
 /data/.
