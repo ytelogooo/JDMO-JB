@@ -15,10 +15,11 @@ own scoring socket. A small web page on port 80 offers the certificate download 
 form.
 
 On first run the plugin generates a certificate authority and a prod.just-dance.com certificate on
-the console. No key ships in the .prx, so the prebuilt release is safe to share, and the private keys
-never leave /data. The CA carries a critical name constraint for just-dance.com, so a phone that
-trusts it only trusts it for Just Dance pairing. To start over, delete /data/jdpair_* and launch the
-game, then install the new certificate on the phone.
+the console. No key ships in the .prx, so the prebuilt release is safe to share. The CA's private
+key is discarded as soon as the certificate is signed, and the certificate's key never leaves /data.
+The CA carries a critical name constraint for just-dance.com, so a phone that trusts it only trusts
+it for Just Dance pairing. To start over, delete /data/jdpair_* and launch the game, then install the
+new certificate on the phone.
 
 The setup page loads Ubisoft Sans and Mark Pro Bold from OnlineWebFonts (onlinewebfonts.com) and falls back to the
 phone's system font when that site can't be reached.

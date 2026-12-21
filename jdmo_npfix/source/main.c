@@ -42,7 +42,7 @@ static int slen(const char *s) {
     return n;
 }
 static void logbuf(const char *s, int len) {
-    int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_APPEND, 0777);
+    int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, s, len);
         close(fd);
@@ -381,6 +381,7 @@ static int64_t sceNpWebApiCreateRequest_hook(int64_t ctx, int64_t ag, int64_t pa
     return r;
 }
 static void try_install_auth(void);
+static void logbody(const char *tag, const char *buf, int n);
 static int64_t sceNpWebApiSendRequest2_hook(int64_t reqId, int64_t pData, int64_t dataSize, int64_t pResp,
                                             int64_t e, int64_t f) {
     (void)e;
@@ -388,7 +389,7 @@ static int64_t sceNpWebApiSendRequest2_hook(int64_t reqId, int64_t pData, int64_
     try_install_auth();
     loghex("FAKE SendRequest2 reqId", (uint64_t)reqId);
     if (pData && dataSize > 0)
-        logcstr("  PUT body=", (const char *)pData);
+        logbody("  PUT body=", (const char *)pData, dataSize > 240 ? 240 : (int)dataSize);
     if (pResp) {
         *(int32_t *)pResp = 200;
     }
@@ -581,6 +582,16 @@ static int g_jdmo_tried = 0;
 #define JDMO_TICKET_URL     "https://hub-api.c0llydoll.com/auth/v1/get-ticket"
 static char g_hubtoken[1200];
 static char g_hubauth[1232];
+
+/* Credentials end up in HTTP headers: printable ASCII only, no spaces or line breaks. */
+static int header_safe(const char *s) {
+    if (!s || !s[0])
+        return 0;
+    for (int i = 0; s[i]; i++)
+        if ((unsigned char)s[i] < 0x21 || (unsigned char)s[i] > 0x7e || s[i] == '"')
+            return 0;
+    return 1;
+}
 
 static void build_jdmo_auth(void) {
     const char *pfx = "uplaypc_v1 t=";
@@ -905,6 +916,12 @@ static int pk_http(int tmpl, const char *method, const char *url, const char *be
     return status;
 }
 
+static void wipe(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--)
+        *v++ = 0;
+}
+
 /* Registers a passkey if none is stored yet and a Hub token is present. */
 static void jdmo_passkey_bootstrap(void) {
     if (g_game_http_ctx < 0)
@@ -1028,6 +1045,7 @@ static void jdmo_passkey_bootstrap(void) {
                     logs("passkey: reg response build failed\n");
             } else
                 logs("passkey: keygen failed\n");
+            wipe(priv, sizeof(priv));
         } else
             logs("passkey: register/start parse failed\n");
     }
@@ -1058,12 +1076,14 @@ static void jdmo_passkey_refresh(void) {
         int fd = open(JDMO_CRED_PATH, O_RDONLY, 0);
         if (fd < 0) {
             logs("passkey: no cred\n");
+            wipe(priv, sizeof(priv));
             return;
         }
         int n = read(fd, cred, 32);
         close(fd);
         if (n != 32) {
             logs("passkey: cred short\n");
+            wipe(priv, sizeof(priv));
             return;
         }
     }
@@ -1079,11 +1099,13 @@ static void jdmo_passkey_refresh(void) {
     if (!sceHttpCreateTemplate || !sceHttpCreateConnectionWithURL || !sceHttpCreateRequestWithURL2 ||
         !sceHttpAddRequestHeader || !sceHttpSendRequest || !sceHttpGetStatusCode || !sceHttpReadData) {
         logs("passkey: http symbols missing\n");
+        wipe(priv, sizeof(priv));
         return;
     }
     int tmpl = jdmo_make_tmpl(g_game_http_ctx);
     if (tmpl < 0) {
         logs("passkey: template create failed\n");
+        wipe(priv, sizeof(priv));
         return;
     }
 
@@ -1123,7 +1145,7 @@ static void jdmo_passkey_refresh(void) {
                     loghex("passkey: login/finish status", (uint64_t)(uint32_t)st);
                     if (st == 200) {
                         char token[1200] = {0};
-                        if (pk_jstr(resp, "\"token\":\"", token, sizeof(token))) {
+                        if (pk_jstr(resp, "\"token\":\"", token, sizeof(token)) && header_safe(token)) {
                             int fd = open(JDMO_AUTHTOKEN_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
                             if (fd >= 0) {
                                 write(fd, token, strlen(token));
@@ -1140,6 +1162,7 @@ static void jdmo_passkey_refresh(void) {
         } else
             logs("passkey: login/start parse failed\n");
     }
+    wipe(priv, sizeof(priv));
     if (sceHttpDeleteTemplate)
         sceHttpDeleteTemplate(tmpl);
 }
@@ -1210,6 +1233,10 @@ static int jdmo_fetch_ticket(void) {
             break;
     }
     g_hubtoken[tn] = 0;
+    if (!header_safe(g_hubtoken)) {
+        logs("JDMO authtoken has unexpected characters (paste only the token) -> not used\n");
+        return 0;
+    }
     {
         const char *pfx = "Bearer ";
         int i = 0;
@@ -1266,10 +1293,15 @@ static int jdmo_fetch_ticket(void) {
                     k++;
                 }
                 g_jdmo_ticket[k] = 0;
-                build_jdmo_auth();
-                g_jdmo_ready = 1;
-                ok = 1;
-                loghex("JDMO fetch: ticket minted OK, len", (uint64_t)(uint32_t)k);
+                if (header_safe(g_jdmo_ticket)) {
+                    build_jdmo_auth();
+                    g_jdmo_ready = 1;
+                    ok = 1;
+                    loghex("JDMO fetch: ticket minted OK, len", (uint64_t)(uint32_t)k);
+                } else {
+                    g_jdmo_ticket[0] = 0;
+                    logs("JDMO fetch: ticket has unexpected characters -> ignored\n");
+                }
             } else
                 logs("JDMO fetch: no \"ticket\" field in response (token expired? re-grab it)\n");
         } else
@@ -1312,6 +1344,11 @@ static void load_jdmo_credentials(void) {
             break;
     }
     g_jdmo_ticket[n] = 0;
+    if (!header_safe(g_jdmo_ticket)) {
+        g_jdmo_ticket[0] = 0;
+        logs("JDMO ticket file has unexpected characters -> ignored\n");
+        return;
+    }
     build_jdmo_auth();
     g_jdmo_ready = 1;
     loghex("JDMO ticket loaded from file, len", (uint64_t)(uint32_t)n);
@@ -1349,10 +1386,21 @@ static int32_t sceHttpAddRequestHeader_hook(int32_t reqId, const char *name, con
     return (int32_t)HOOK_CONTINUE(sceHttpAddRequestHeader, gen_t, (int64_t)reqId, (int64_t)name, (int64_t)nv,
                                   (int64_t)mode, 0, 0);
 }
+/* https://public-ubiservices.ubi.com/<...>/profiles/sessions, host matched exactly. */
+static int is_ubi_session_url(const char *url) {
+    static const char host[] = "https://public-ubiservices.ubi.com/";
+    for (int i = 0; host[i]; i++) {
+        char c = url[i];
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+        if (c != host[i])
+            return 0;
+    }
+    return contains_ci(url + sizeof(host) - 2, "/profiles/sessions");
+}
 static int32_t sceHttpCreateRequestWithURL2_hook(int32_t connId, const char *method, const char *url,
                                                  uint64_t clen) {
-    int is_sess = (url && contains_ci(url, "public-ubiservices") && contains_ci(url, "/profiles/sessions") &&
-                   method && (method[0] == 'P' || method[0] == 'p'));
+    int is_sess = (url && is_ubi_session_url(url) && method && (method[0] == 'P' || method[0] == 'p'));
     int32_t r = (int32_t)HOOK_CONTINUE(sceHttpCreateRequestWithURL2, gen_t, (int64_t)connId, (int64_t)method,
                                        (int64_t)url, (int64_t)clen, 0, 0);
     if (url && r > 0) {
@@ -1380,12 +1428,10 @@ static int32_t sceHttpSendRequest_hook(int32_t reqId, const void *postData, uint
     }
     if (si < 0 && cls_of(reqId) == REQ_JD_CONTENT && postData && size > 0 && g_jmcs_bc < 1) {
         g_jmcs_bc++;
-        if (has_secret((const char *)postData, (int)size))
+        int ln = size > 8192 ? 8192 : (int)size;
+        if (has_secret((const char *)postData, ln))
             loghex("  JMCS req body <redacted: credentials>, len", (uint64_t)size);
         else {
-            int ln = (int)size;
-            if (ln > 8192)
-                ln = 8192;
             static char mb[8192];
             memcpy(mb, (const char *)postData, ln);
             mask_public_ip(mb, ln);
@@ -1462,9 +1508,7 @@ static int32_t sceHttpReadData_hook(int32_t reqId, void *data, uint64_t size) {
         int rem = total - off;
         if (rem <= 0)
             return 0;
-        int cp = (int)size;
-        if (cp > rem)
-            cp = rem;
+        int cp = size < (uint64_t)rem ? (int)size : rem;
         if (data && cp > 0) {
             memcpy(data, b + off, cp);
             g_ubi_off[ui] = off + cp;

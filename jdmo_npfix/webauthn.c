@@ -168,9 +168,11 @@ static int attestation_object(const uint8_t *ad, int adLen, uint8_t *out) {
     return o;
 }
 
-static int client_data(const char *type, const char *challenge_b64, const char *origin, char *out) {
-    return sprintf(out, "{\"type\":\"%s\",\"challenge\":\"%s\",\"origin\":\"%s\",\"crossOrigin\":false}",
-                   type, challenge_b64, origin);
+static int client_data(const char *type, const char *challenge_b64, const char *origin, char *out, int cap) {
+    int n =
+        snprintf(out, cap, "{\"type\":\"%s\",\"challenge\":\"%s\",\"origin\":\"%s\",\"crossOrigin\":false}",
+                 type, challenge_b64, origin);
+    return (n > 0 && n < cap) ? n : -1;
 }
 
 int wa_keygen(uint8_t priv[32], uint8_t pub[64], uint8_t credId[32]) {
@@ -185,7 +187,9 @@ int wa_registration_response(const char *challenge_b64, const char *origin, cons
                              const uint8_t pub[64], const uint8_t *credId, int credIdLen, char *out,
                              int outsz) {
     char cdj[512];
-    int cdjLen = client_data("webauthn.create", challenge_b64, origin, cdj);
+    int cdjLen = client_data("webauthn.create", challenge_b64, origin, cdj, sizeof(cdj));
+    if (cdjLen < 0)
+        return -1;
     uint8_t ad[256];
     int adLen = auth_data(rpId, 1, credId, credIdLen, pub, ad);
     uint8_t att[384];
@@ -208,7 +212,9 @@ int wa_assertion_response(const char *challenge_b64, const char *origin, const c
                           const uint8_t priv[32], const uint8_t *credId, int credIdLen,
                           const char *userHandle_b64, char *out, int outsz) {
     char cdj[512];
-    int cdjLen = client_data("webauthn.get", challenge_b64, origin, cdj);
+    int cdjLen = client_data("webauthn.get", challenge_b64, origin, cdj, sizeof(cdj));
+    if (cdjLen < 0)
+        return -1;
     uint8_t ad[64];
     int adLen = auth_data(rpId, 0, 0, 0, 0, ad); // 37 bytes
     uint8_t cdjHash[32];

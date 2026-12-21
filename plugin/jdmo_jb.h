@@ -1,6 +1,6 @@
 #pragma once
 
-#define JDMO_JB_VERSION "1.3.0"
+#define JDMO_JB_VERSION "1.3.1"
 
 /* Online sign-in: PSN stubs, passkey login and the JDMO game ticket (jdmo_npfix/). */
 void npfix_start(void);

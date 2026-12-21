@@ -16,16 +16,23 @@ on:
   workflow_dispatch:
 
 env:
-  OO_VERSION: v0.5.4          # preferred OpenOrbis toolchain release (falls back to latest)
+  OO_VERSION: v0.5.4                                          # OpenOrbis toolchain release
+  OO_SHA256: ""                                               # its archive's SHA-256 (verified when set)
+  GOLDHEN_SDK_COMMIT: bcea3c7ef01dac6d7f9f49ebf9e90fe66d86f5f7  # GoldHEN Plugins SDK commit
+
+# Third-party actions are pinned to full commit SHAs; the comment names the release.
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # lets the release step attach jdmo_jb.prx
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install clang / lld / llvm
         run: |
@@ -39,18 +46,16 @@ jobs:
         run: |
           set -e
           mkdir -p "$HOME/oo"
-          ASSET=""
-          LATEST=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
-                   | python3 -c 'import sys,json;print(json.load(sys.stdin).get("tag_name",""))' || true)
-          for TAG in "${OO_VERSION}" "${LATEST}"; do
-            [ -z "$TAG" ] && continue
-            ASSET=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/${TAG}" \
-                    | python3 -c "import sys,json; d=json.load(sys.stdin); a=[x['browser_download_url'] for x in d.get('assets',[]) if x['name'].endswith(('.tar.gz','.tgz'))]; print(a[0] if a else '')" || true)
-            if [ -n "$ASSET" ]; then echo "using toolchain tag ${TAG}"; break; fi
-          done
+          ASSET=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/tags/${OO_VERSION}" \
+                  | python3 -c "import sys,json; d=json.load(sys.stdin); a=[x['browser_download_url'] for x in d.get('assets',[]) if x['name'].endswith(('.tar.gz','.tgz'))]; print(a[0] if a else '')")
           echo "toolchain asset: $ASSET"
           test -n "$ASSET"
           curl -fL -o /tmp/oo.tar.gz "$ASSET"
+          GOT=$(sha256sum /tmp/oo.tar.gz | cut -d' ' -f1)
+          echo "toolchain sha256: $GOT"
+          if [ -n "$OO_SHA256" ] && [ "$GOT" != "$OO_SHA256" ]; then
+            echo "toolchain archive does not match the pinned SHA-256"; exit 1
+          fi
           tar -xzf /tmp/oo.tar.gz -C "$HOME/oo"
           OO_ROOT=$(dirname "$(find "$HOME/oo" -name link.x | head -1)")
           test -n "$OO_ROOT"
@@ -62,7 +67,10 @@ jobs:
       - name: Build GoldHEN Plugins SDK
         run: |
           set -e
-          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK "$HOME/ghsdk"
+          git init -q "$HOME/ghsdk"
+          git -C "$HOME/ghsdk" fetch -q --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK "$GOLDHEN_SDK_COMMIT"
+          git -C "$HOME/ghsdk" checkout -q FETCH_HEAD
+          test "$(git -C "$HOME/ghsdk" rev-parse HEAD)" = "$GOLDHEN_SDK_COMMIT"
           make -C "$HOME/ghsdk" all
           ls -l "$HOME/ghsdk/libGoldHEN_Hook.a" "$HOME/ghsdk/build/crtprx.o"
           echo "GOLDHEN_SDK=$HOME/ghsdk" >> "$GITHUB_ENV"
@@ -95,14 +103,24 @@ jobs:
           ls -l jdmo_jb.prx
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jdmo-jb-plugins
-          if-no-files-found: warn
+          if-no-files-found: error
           path: jdmo_jb.prx
 
-      - name: Attach to release (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  # Only this job can write to the repository, and it runs no build tools.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: jdmo-jb-plugins
+      - name: Attach to release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: jdmo_jb.prx

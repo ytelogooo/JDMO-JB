@@ -10,7 +10,7 @@
  *   :80   HTTP  setup page: certificate download and in-game name form
  *
  * The certificate authority is generated on the console the first time the plugin runs. It is
- * limited to just-dance.com and its private key never leaves /data.
+ * limited to just-dance.com, and its private key is discarded once the pairing certificate is signed.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -48,7 +48,6 @@
 #include "ca_bundle.h"
 #include "logo_png.h"
 #define REDIRECT_HOST    "prod.just-dance.com"
-#define ALT_HOST         "public-ubiservices.ubi.com"
 #define JMCS_UPSTREAM    "jmcs-main.c0llydoll.com"
 #define JMCS_PORT        443
 #define DNS_UPSTREAM     "1.1.1.1"
@@ -59,7 +58,6 @@
 #define PAIRING_OFF_PATH "/data/jdmo_nopair"
 
 #define CA_CERT_PATH    "/data/jdpair_ca.pem"
-#define CA_KEY_PATH     "/data/jdpair_ca_key.pem"
 #define LEAF_CERT_PATH  "/data/jdpair_leaf.pem"
 #define LEAF_KEY_PATH   "/data/jdpair_leaf_key.pem"
 #define MOBILECONF_PATH "/data/jdpair_ca.mobileconfig"
@@ -77,7 +75,7 @@ int *__errno_location(void) {
 /* ---- Logging and files --------------------------------------------------- */
 
 static void logbuf(const char *s, int len) {
-    int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_APPEND, 0777);
+    int fd = open(LOGPATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {
         write(fd, s, len);
         close(fd);
@@ -334,8 +332,10 @@ static int generate_certs(void) {
     mbedtls_x509write_crt_set_subject_key_identifier(&ca);
     mbedtls_x509write_crt_set_authority_key_identifier(&ca);
     if (mbedtls_x509write_crt_set_extension(&ca, (const char *)NC_OID, sizeof(NC_OID), 1, NC_VAL,
-                                            sizeof(NC_VAL)) != 0)
-        logln("certs: nameConstraints FAILED (continuing)");
+                                            sizeof(NC_VAL)) != 0) {
+        logln("certs: nameConstraints FAILED");
+        goto done;
+    }
 
     mbedtls_x509write_crt_set_version(&leaf, MBEDTLS_X509_CRT_VERSION_3);
     mbedtls_x509write_crt_set_md_alg(&leaf, MBEDTLS_MD_SHA256);
@@ -366,29 +366,19 @@ static int generate_certs(void) {
         mbedtls_x509write_crt_set_ext_key_usage(&leaf, &eku);
     }
     {
-        mbedtls_x509_san_list s0, s1;
+        mbedtls_x509_san_list s0;
         memset(&s0, 0, sizeof(s0));
-        memset(&s1, 0, sizeof(s1));
         s0.node.type = MBEDTLS_X509_SAN_DNS_NAME;
         s0.node.san.unstructured_name.tag = MBEDTLS_ASN1_IA5_STRING;
         s0.node.san.unstructured_name.p = (unsigned char *)REDIRECT_HOST;
         s0.node.san.unstructured_name.len = strlen(REDIRECT_HOST);
-        s0.next = &s1;
-        s1.node.type = MBEDTLS_X509_SAN_DNS_NAME;
-        s1.node.san.unstructured_name.tag = MBEDTLS_ASN1_IA5_STRING;
-        s1.node.san.unstructured_name.p = (unsigned char *)ALT_HOST;
-        s1.node.san.unstructured_name.len = strlen(ALT_HOST);
-        s1.next = NULL;
+        s0.next = NULL;
         if (mbedtls_x509write_crt_set_subject_alternative_name(&leaf, &s0) != 0) {
             logln("certs: leaf SAN FAILED");
             goto done;
         }
     }
 
-    if (write_key_pem(&ca_key, CA_KEY_PATH, 0600) != 0) {
-        logln("certs: write CA key FAILED");
-        goto done;
-    }
     if (write_crt_pem(&ca, CA_CERT_PATH, 0644) != 0) {
         logln("certs: write CA cert FAILED");
         goto done;
@@ -1344,7 +1334,12 @@ static void handle_client(int cfd) {
     }
 
     static char resp[32768];
-    if (strstr(req, "/sessions/")) {
+    int is_sessions = 0;
+    {
+        const char *sp = strchr(req, ' ');
+        is_sessions = sp && sp < he && strncmp(sp + 1, "/sessions/", 10) == 0;
+    }
+    if (is_sessions) {
 
         static char fwd[16384];
         int fn = 0, ovf = 0;
@@ -1523,7 +1518,6 @@ static void *boot_thread(void *arg) {
     struct jailbreak_backup jb;
     memset(&jb, 0, sizeof(jb));
     int jr = sys_sdk_jailbreak(&jb);
-    logf("jailbreak %s", jr == 0 ? "OK" : "returned nonzero");
 
     int yes = 1;
     int ds = socket(AF_INET, SOCK_DGRAM, 0);
@@ -1535,7 +1529,6 @@ static void *boot_thread(void *arg) {
     da.sin_addr.s_addr = INADDR_ANY;
     da.sin_port = htons(DNS_PORT);
     int dbind = (ds >= 0) ? bind(ds, (struct sockaddr *)&da, sizeof(da)) : -1;
-    logln(dbind == 0 ? "bind :53 OK" : "bind :53 FAILED");
 
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls >= 0)
@@ -1546,7 +1539,6 @@ static void *boot_thread(void *arg) {
     la.sin_addr.s_addr = INADDR_ANY;
     la.sin_port = htons(HTTPS_PORT);
     int lbind = (ls >= 0) ? bind(ls, (struct sockaddr *)&la, sizeof(la)) : -1;
-    logln(lbind == 0 ? "bind :443 OK" : "bind :443 FAILED");
 
     int hs = socket(AF_INET, SOCK_STREAM, 0);
     if (hs >= 0)
@@ -1557,9 +1549,13 @@ static void *boot_thread(void *arg) {
     ha.sin_addr.s_addr = INADDR_ANY;
     ha.sin_port = htons(HTTP_PORT);
     int hbind = (hs >= 0) ? bind(hs, (struct sockaddr *)&ha, sizeof(ha)) : -1;
-    logln(hbind == 0 ? "bind :80 OK" : "bind :80 FAILED (CA still reachable via FTP)");
 
     sys_sdk_unjailbreak(&jb);
+    /* Logged afterwards: the log file is not writable while the credentials are elevated. */
+    logf("jailbreak %s", jr == 0 ? "OK" : "returned nonzero");
+    logln(dbind == 0 ? "bind :53 OK" : "bind :53 FAILED");
+    logln(lbind == 0 ? "bind :443 OK" : "bind :443 FAILED");
+    logln(hbind == 0 ? "bind :80 OK" : "bind :80 FAILED (CA still reachable via FTP)");
     logln("privileges dropped");
 
     if (dbind != 0 || lbind != 0) {
